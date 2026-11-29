@@ -15,7 +15,15 @@ This module is torch-free.
 
 from __future__ import annotations
 
-from evalrx.core.spec import AttnSemantics, AudioSpec, JaxSpec, ModelSpec, ModulePaths, VisionSpec
+from evalrx.core.spec import (
+    AttnSemantics,
+    AudioSpec,
+    JaxSpec,
+    LoopSpec,
+    ModelSpec,
+    ModulePaths,
+    VisionSpec,
+)
 
 REGISTRY: dict[str, ModelSpec] = {}
 
@@ -701,6 +709,112 @@ _add(ModelSpec(
         "hf_local loads 'nemotron-3-nano-omni-30b-a3b-reasoning' (BF16)",
     ) + _NEMOTRON_OMNI_CAVEATS[1:3],
 ))
+
+# ----------------------------------------------------------------------
+# Looped transformers: one block of layers runs several times per token (2026-11-29)
+# ----------------------------------------------------------------------
+# Both families are native in transformers >= 5.24.0 and were loaded on one A100 with
+# 5.24.1. The pass count is a config value the model code reads at every forward
+# (``LoopSpec.passes_attr``), so one loaded checkpoint answers at any of its counts.
+_LOOPED_CAVEATS = (
+    "LOOPED stack: a forward returns one hidden state and one attention map per layer "
+    "EXECUTION, not per layer module, and a hook on a looped layer fires once per pass. "
+    "The analyzers index both by layer, so hf_local withholds the capture capabilities "
+    "(attention, hidden states, logits, gradients) on a looped spec until they address "
+    "execution steps: only the black-box analyzers are offered",
+    "the pass count: --loop-passes / RuntimeConfig.arch['loop_passes'] sets it for a run, "
+    "Model.at_loop_passes(n) for a block of calls; the benchmark records it in the run's "
+    "model identity. Unset = the checkpoint's own",
+)
+_add(ModelSpec(
+    key="dory1.0-4b", family="dory", model_type="dory",
+    hf_repo="nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16",
+    auto_class="AutoModelForCausalLM", processor_class="AutoTokenizer",
+    min_transformers="5.24.0", is_reasoning=True,
+    # the template defaults to thinking ON; False pre-fills an empty <think></think>
+    chat_template_kwargs={"enable_thinking": False},
+    attn_semantics=AttnSemantics.UNVERIFIED,
+    module_paths=ModulePaths(decoder_layers="model.layers"),
+    loop=LoopSpec(
+        passes_attr="n_recurrent_loops", choices=(1, 2, 3, 4),
+        start_attr="n_input_layers", length_attr="n_recurrent_layers",
+        carry="every loop re-enters the block with norm(its state) + the input block's output",
+    ),
+    caveats=_LOOPED_CAVEATS + (
+        "36 layer modules = 8 input + 20 recurrent + 8 output; the checkpoint's own count is "
+        "2 loops (56 layer executions), its card offers 1 to 4 and does not say which counts "
+        "it was trained at. Read the block sizes off the LIVE config: config.json lists "
+        "attention and MLP sub-blocks separately (72, 40 recurrent) and DoryConfig halves them",
+        "normalized GPT: hidden states stay on the unit sphere, a layer's residual update is "
+        "an interpolation, and the output head is its own class (DoryLMHead), so "
+        "lm_head(norm(h)) is not this model's readout of an intermediate state",
+        "sliding-window attention (1024) with full attention every fourth layer; "
+        "attn_semantics stays UNVERIFIED until the captured tensors are checked",
+        "thinking is OFF here (enable_thinking=False on every render); text only; ~8 GB "
+        "BF16. The GGUF sibling runs only on NVIDIA's llama.cpp fork and has no spec",
+    ),
+))
+for _key, _repo, _choices, _note in (
+    ("tml-d24-varloop", "thinkingmachines/TML-d24-varloop-research", (1, 2, 3, 4, 5),
+     "trained with 1 to 5 passes (1:2:6:2:1), then post-trained at 3; its card says not to "
+     "compare its scores with Inkling 2 Mini's"),
+    ("inkling-2-mini", "thinkingmachines/Inkling-2-Mini", (3,),
+     "fixed at 3 passes: no pass count to set, so no LOOP_PASSES capability"),
+):
+    _add(ModelSpec(
+        key=_key, family="inkling2_loop", model_type="inkling2_loop", hf_repo=_repo,
+        auto_class="AutoModelForMultimodalLM", processor_class="AutoProcessor",
+        min_transformers="5.24.0", is_moe=True, is_reasoning=True,
+        # "none" is the template's lowest effort and the model still writes a thinking
+        # message under it (40 to 70 tokens on one-line questions), so the prompt opens
+        # the answer message itself; see the caveat
+        chat_template_kwargs={"reasoning_effort": "none"},
+        answer_prefix="<|message_model|><|content_text|>", answer_stop=("<|end_message|>",),
+        attn_semantics=AttnSemantics.UNVERIFIED,
+        module_paths=ModulePaths(decoder_layers="model.language_model.layers",
+                                 vision_tower="model.vision_tower",
+                                 router="mlp.gate", experts="mlp.experts"),
+        vision=VisionSpec(image_token_id_attr="image_token_id",
+                          merge_size_attr="vision_config.spatial_merge_size",
+                          grid_source="grid_thw"),
+        loop=LoopSpec(
+            passes_attr="text_config.loop_num_passes", choices=_choices, trained=_choices,
+            start_attr="text_config.loop_layer_index_start",
+            end_attr="text_config.loop_layer_index_end",
+            carry="every pass restarts from the state before the block and reads gated "
+                  "messages from the pass before it (into each layer's q, k, v and MLP inputs)",
+        ),
+        caveats=_LOOPED_CAVEATS + (
+            f"24 layer modules, layers 6 to 17 looped (48 layer executions at 3 passes); {_note}",
+            "direct answers by prefill: the generation prompt ends at the user's "
+            "<|end_message|> and the model itself opens its message and picks thinking or "
+            "text. This spec appends <|message_model|><|content_text|> (answer_prefix), so the "
+            "first generated token is the first answer token, and stops on <|end_message|> "
+            "(answer_stop)",
+            "what that direct answer is: on one-step questions (yes/no, a letter, one number) "
+            "the message is the answer, 1 or 2 tokens. On multi-step questions the model "
+            "reasons inside the message (17 to 190 tokens on nine word problems at 3 passes) "
+            "and often ends it without stating the answer; left to go on it writes a further "
+            "text message with the answer alone, sometimes after a thinking message, and that "
+            "answer can differ from the first message's (one of twelve prompts: '3', then "
+            "'30'). The stop cuts the turn there, so this spec measures the answer the model "
+            "commits to at once, not what its whole turn reaches. Clearing the prefix and the "
+            "stop (--enable-thinking) returns the turn's messages joined as one text: nothing "
+            "here takes the last message apart from the thinking before it",
+            "MoE in every layer (128 experts, top 8; router mlp.gate, experts one fused "
+            "parameter); the forward can return router_logits, one per layer execution",
+            "NVFP4 + MXFP8 checkpoint (~20 GB, quant_method modelopt): transformers "
+            "dequantizes the experts to BF16 at load, ~51 GB on the card, any CUDA GPU",
+            "attention adds a relative position bias and per-token sinks and has no SDPA "
+            "dispatch (eager only: use --attn-impl auto or eager); attn_semantics stays "
+            "UNVERIFIED",
+            "padded batches on hf_local are checked against single inputs on "
+            "TML-d24-varloop-research (float32, greedy, at 1, 3 and 5 passes; 12 text prompts, "
+            "4 images of one size, 4 of different sizes): the same text on every input, "
+            "logprobs within 1e-5. In bfloat16 the texts were also the same and the logprobs "
+            "differed by up to 0.12, the dtype's own noise",
+        ),
+    ))
 
 __all__ = ["REGISTRY", "get_spec", "list_specs"]
 

@@ -217,6 +217,32 @@ capabilities = frozenset({Capability.GENERATE, Capability.ATTENTION})
 The registry can then list compatible analyzers for a model, and `compose(...,
 want=...)` can fail early before loading weights.
 
+### Looped models
+
+A looped transformer runs one block of its layers several times per token and
+reads the number of passes from its config at every forward. A spec declares
+this with `ModelSpec.loop`, a `LoopSpec` that names the config attribute holding
+the count and the counts the checkpoint may run with (`dory1.0-4b`: 1 to 4;
+`tml-d24-varloop`: 1 to 5; `inkling-2-mini`: fixed at 3).
+
+- `RuntimeConfig.arch["loop_passes"]` sets the count for a whole run. It is
+  checked against the spec before any weight is read.
+- A spec with more than one count grants `Capability.LOOP_PASSES`, and
+  `model.at_loop_passes(n)` is a context manager that runs the calls inside it at
+  `n` passes and then restores the count. `loop_contrast` uses it to re-ask each
+  case at every other count.
+- A looped forward returns one hidden state and one attention map per layer
+  execution, not per layer module, and a hook on a looped layer fires once per
+  pass. The analyzers still index both by layer, so `hf_local` withholds
+  `ATTENTION`, `HIDDEN_STATES`, `LOGITS` and `GRADIENTS` on a looped spec. Every
+  white-box analyzer is reported unsupported there until the white-box access
+  addresses execution steps.
+
+`ModelSpec.answer_prefix` is text appended to the rendered generation prompt, for
+a chat template that has no switch to turn thinking off. The Inkling 2 loop specs
+use it to open the answer message, so the first generated token is the first
+answer token; `answer_stop` names the tokens that close it.
+
 ### `FailureCase`
 
 `FailureCase` is the common data unit. It is meant to hold inputs, labels,

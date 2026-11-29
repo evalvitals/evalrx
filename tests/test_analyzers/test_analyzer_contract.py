@@ -44,6 +44,7 @@ from evalrx.analyzers.lens.tuned_lens import TunedLensAnalyzer
 from evalrx.analyzers.perturbation.context_shap import ContextShapAnalyzer
 from evalrx.analyzers.perturbation.cot_faithfulness import CoTFaithfulnessAnalyzer
 from evalrx.analyzers.perturbation.format_sensitivity import FormatSensitivityAnalyzer
+from evalrx.analyzers.perturbation.loop_contrast import LoopContrastAnalyzer
 from evalrx.analyzers.perturbation.mm_shap import MMShapAnalyzer
 from evalrx.analyzers.perturbation.modality_ablation import ModalityAblationAnalyzer
 from evalrx.analyzers.perturbation.perturbation_battery import PerturbationBattery
@@ -72,7 +73,7 @@ from evalrx.core.registry import registry
 from evalrx.core.result import Result
 from evalrx.datasets import cases_from_records
 from evalrx.wsp import TensorEdit, WeightEdit
-from tests.conftest import FakeModel
+from tests.conftest import FakeModel, LoopedFakeModel
 
 # ── shared fixtures ────────────────────────────────────────────────────────────
 
@@ -364,6 +365,8 @@ _RUNNABLE: list[tuple[Any, Any, Any]] = [
         answers=["yes"],  # repeated for every strategy call
         capabilities={Capability.GENERATE},
     ), _contrast_batch()),
+    # a looped model: the same answer at every pass count
+    (LoopContrastAnalyzer(), LoopedFakeModel(lambda prompt, passes: "yes"), _contrast_batch()),
     # text probes (2026-08)
     (SelfCheckConsistencyAnalyzer(n_samples=2), ScriptedFakeModel(
         answers=["The sky is blue today. Paris is in France."],
@@ -480,6 +483,7 @@ _EXPECTED_FINDING_KEYS: dict[str, set[str]] = {
     "pope": {"n", "unparsed", "accuracy", "precision", "recall", "f1", "yes_rate"},
     "chair": {"n", "chair_i", "chair_s"},
     "prompt_contrast": {"n_cases", "n_strategies", "n_unscored", "by_strategy"},
+    "loop_contrast": {"n_cases", "n_strategies", "n_unscored", "by_strategy", "base_passes", "passes"},
 }
 
 
@@ -666,6 +670,17 @@ def _check_chair(f: dict[str, Any]) -> None:
     assert f["chair_s"] == 0.0
 
 
+def _check_loop_contrast(f: dict[str, Any]) -> None:
+    assert f["n_cases"] == 1 and f["n_unscored"] == 0
+    # the run's own count (3) is the baseline; the four other counts are named by count
+    assert f["base_passes"] == 3 and f["n_strategies"] == 5
+    assert f["passes"] == {"baseline": 3, "p1": 1, "p2": 2, "p4": 4, "p5": 5}
+    assert set(f["by_strategy"]) == set(f["passes"])
+    # "yes" at every count satisfies the gold-yes rubric, and the answer never moves
+    assert all(set(v.values()) == {1.0} for v in f["by_strategy"].values())
+    assert f["per_case"][0]["pass_sensitivity"] == 0.0
+
+
 def _check_prompt_contrast(f: dict[str, Any]) -> None:
     assert f["n_cases"] == 1
     assert f["n_strategies"] == 3
@@ -849,6 +864,7 @@ _FINDING_INVARIANTS: dict[str, Callable[[dict[str, Any]], None]] = {
     "pope": _check_pope,
     "chair": _check_chair,
     "prompt_contrast": _check_prompt_contrast,
+    "loop_contrast": _check_loop_contrast,
     "selfcheck_consistency": _check_selfcheck,
     "format_sensitivity": _check_format_sensitivity,
     "cot_faithfulness": _check_cot_faithfulness,

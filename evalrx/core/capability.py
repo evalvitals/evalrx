@@ -29,6 +29,10 @@ class Capability(str, Enum):
     EMBEDDINGS = "embeddings"       # input/output embedding vectors
     ACTIVATIONS = "activations"     # arbitrary hooked module activations
     GRADIENTS = "gradients"         # input/parameter gradients (saliency)
+    #: A looped model whose number of passes over the shared block can be set per
+    #: call (``Model.at_loop_passes``): the same weights answer with less or more
+    #: computation per token.
+    LOOP_PASSES = "loop_passes"
 
     def __repr__(self) -> str:  # pragma: no cover - cosmetic
         return f"Capability.{self.name}"

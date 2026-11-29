@@ -6,6 +6,66 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — looped transformers: three specs, the pass count as a run setting, a pass-count contrast
+
+A looped transformer runs one block of its layers several times per token and reads the
+number of passes from its config at every forward, so one loaded checkpoint answers
+with less or more computation per token. Three specs are registered (transformers
+>= 5.24). The first two were loaded and run on one A100 80 GB (7.5 GB and 49 GB in
+bf16); Inkling 2 Mini has the second one's architecture and was not loaded here:
+
+- `dory1.0-4b` (NVIDIA Nemotron-Labs Dory 1.0 4B, text): 8 input + 20 recurrent + 8
+  output layers, 1 to 4 loops, the checkpoint's own count 2.
+- `tml-d24-varloop` (Thinking Machines, text + image, MoE): layers 6 to 17 of 24 looped,
+  1 to 5 passes, the checkpoint's own count 3.
+- `inkling-2-mini`: the same architecture fixed at 3 passes.
+
+They are reached by their spec key (`--model dory1.0-4b --backend hf_local`); the size
+matrix of the released benchmark is unchanged. What comes with them:
+
+- `ModelSpec.loop` (`LoopSpec`): the config attribute that holds the pass count, the
+  counts the checkpoint may run with, and where the looped block starts and ends.
+- `RuntimeConfig.arch["loop_passes"]` / `--loop-passes N` set the count for a run. It is
+  checked against the spec before any weight is read. The run directory gets a `.p<N>`
+  suffix, and `baseline.json`, the run log and the triage's model identity record the
+  count the loaded model runs with (the checkpoint's own count when the flag is absent).
+  A spec without a loop block records nothing, so earlier identities hold.
+- `Capability.LOOP_PASSES` and `Model.at_loop_passes(n)`: a context manager that runs the
+  calls inside it at `n` passes and restores the count, also when a call raises.
+- `loop_contrast` (black-box, `GENERATE` + `LOOP_PASSES`): re-asks each case at every
+  other pass count, the run's own count again as the baseline, and scores each answer.
+  Its output has `prompt_contrast`'s shape (`by_strategy`), so the paired tests read it
+  unchanged; per case it reports `pass_sensitivity`.
+- Triage: `rules.LOOP_LAYERS` holds a layer `Sp` for route S ("does a stable error
+  survive when the looped block makes fewer or more passes"), placed after `Sb` by
+  `rules.with_loop_layers()`. The benchmark runner adds it only for a model with
+  `LOOP_PASSES`. It is not in `LAYERS`: a layer no tool can answer still counts as a
+  coverage unit, so adding it for every model would change the value of every candidate
+  on the models that cannot run it. Its carded readings compare FAIL cases with their
+  PASS controls: `pass_flip_rate`, `pass_flip_fewer` and `pass_flip_more`, the share of
+  the other counts (all, those below the run's, those above it) at which the answer
+  differs from the answer at the run's own count.
+- `ModelSpec.answer_prefix` / `answer_stop`: text appended to the rendered generation
+  prompt and the tokens that close the answer. The Inkling 2 loop template has no switch
+  that turns thinking off (at `reasoning_effort="none"` the model still writes a thinking
+  message of 40 to 70 tokens on one-line questions), so those specs open the answer
+  message in the prompt. `--enable-thinking` clears both. What the prefix measures: on a
+  one-step question the message is the answer (1 or 2 tokens); on a multi-step question
+  the model reasons inside the message and, left to go on, writes the answer in a later
+  message, which the stop cuts off. The spec's caveats give the counts.
+- `inkling2_loop` joins `BATCHED_MULTIMODAL_FAMILIES`: on TML-d24-varloop-research in
+  float32, greedy, at 1, 3 and 5 passes, padded batches gave the same text as single
+  inputs on every input (12 text prompts, 4 images of one size, 4 of different sizes),
+  logprobs within 1e-5. Dory is text-only and batches like any text spec (float32:
+  identical; bfloat16: same texts, logprobs up to 0.04 apart).
+
+White-box analyzers do not run on a looped spec yet. A looped forward returns one hidden
+state and one attention map per layer execution (Dory: 36 / 56 / 76 / 96 at 1 to 4 loops),
+and a hook on a looped layer fires once per pass, while the analyzers and
+`analyzers/_internals` index both by layer module. `hf_local` therefore withholds
+`ATTENTION`, `HIDDEN_STATES`, `LOGITS` and `GRADIENTS` on a spec with a loop block, and
+those analyzers are reported unsupported instead of misreading the stack.
+
 ### Added — `--reason-first`: Stage 0 can ask for the reasoning before the answer
 
 A task's own prompt asks for the answer alone ("Answer with only the option letter."),

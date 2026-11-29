@@ -19,8 +19,8 @@ lazily so this module imports on a torch-free install.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
-from contextlib import nullcontext
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, TypeVar
 
 from evalrx.core.capability import Capability, CapabilityError
@@ -54,7 +54,7 @@ _R = TypeVar("_R")
 #: answers rather than an error, so any other multimodal family runs one input
 #: at a time until it is checked and added here.
 BATCHED_MULTIMODAL_FAMILIES = frozenset(
-    {"qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_5", "qwen2_audio"})
+    {"qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_5", "qwen2_audio", "inkling2_loop"})
 
 # capability -> HF forward flag
 _CAPTURE_FLAGS = {
@@ -93,7 +93,23 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
         # template renders tools (declared per-model via spec.tool_calling).
         if spec.tool_calling:
             caps.add(Capability.TOOL_CALLS)
+        if spec.loop is not None:
+            # A looped stack returns one hidden state and one attention map per layer
+            # EXECUTION, and a hook on a looped layer fires once per pass, while the
+            # analyzers (and analyzers/_internals) index both by layer module. Until they
+            # address execution steps the capture capabilities are withheld here, so a
+            # white-box analyzer is reported unsupported instead of misreading the stack.
+            # forward() itself still captures for a caller that knows the layout.
+            caps -= {Capability.ATTENTION, Capability.HIDDEN_STATES, Capability.LOGITS, Capability.GRADIENTS}
+            # LOOP_PASSES: more than one pass count to choose from.
+            if spec.loop.variable:
+                caps.add(Capability.LOOP_PASSES)
         self.capabilities = frozenset(caps)
+        unknown = sorted(set(runtime.arch) - set(self._ARCH_KEYS))
+        if unknown:
+            raise ValueError(f"{spec.key}: unknown runtime.arch keys {unknown}; known: {list(self._ARCH_KEYS)}")
+        if "loop_passes" in runtime.arch:
+            self._check_passes(runtime.arch["loop_passes"])  # before any weight is read
         self.modalities = frozenset(spec.modalities)  # text / image / audio / video, from the spec
 
     @classmethod
@@ -114,6 +130,7 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
         self = cls(spec, runtime or RuntimeConfig())
         self._apply_family_shims(model, tokenizer)
         self._hf = (model, tokenizer)  # bypass lazy load(); a bare tokenizer acts as processor
+        self._apply_arch()
         if Capability.ATTENTION in self.capabilities:
             self._ensure_eager_attention(model)
         return self
@@ -140,6 +157,8 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
 
         Applied to the top-level model AND an embedded ``language_model`` (the
         Omni wrapper generates through it). No-op for every other family.
+
+        A spec with an ``answer_prefix`` also stops on its ``answer_stop`` tokens.
         """
         if self.spec.family in self._GENERATE_SHIM_FAMILIES:
             import types
@@ -151,16 +170,31 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
                     continue
                 if hasattr(target, "_supports_default_dynamic_cache"):
                     target._supports_default_dynamic_cache = types.MethodType(lambda _self: False, target)
-                gen_cfg = getattr(target, "generation_config", None)
-                if gen_cfg is None or tok_eos is None:
-                    continue
-                current = gen_cfg.eos_token_id
-                ids = list(current) if isinstance(current, (list, tuple)) else ([current] if current is not None else [])
-                if tok_eos not in ids:
-                    gen_cfg.eos_token_id = ids + [int(tok_eos)]
-                    logger.info("%s: generation stops on tokenizer eos %s as well (was %s)",
-                                self.spec.key, tok_eos, current)
+                if tok_eos is not None:
+                    self._also_stop_on(target, [int(tok_eos)], "tokenizer eos")
+        if self.spec.answer_prefix and self.spec.answer_stop:
+            # The prefix opened the answer and these tokens close it. A model that writes
+            # several messages per turn would otherwise go on to the next one.
+            tok = getattr(processor, "tokenizer", processor)
+            ids = [tok.convert_tokens_to_ids(t) for t in self.spec.answer_stop]
+            unknown = [t for t, i in zip(self.spec.answer_stop, ids)
+                       if i is None or i == getattr(tok, "unk_token_id", None)]
+            if unknown:
+                raise ValueError(f"{self.spec.key}: spec.answer_stop tokens {unknown} are not in the vocabulary")
+            self._also_stop_on(model, [int(i) for i in ids], "the answer's closing token")
         self._suppress_talker_audio(model)
+
+    def _also_stop_on(self, target, token_ids: "list[int]", what: str) -> None:
+        """Add *token_ids* to ``target.generation_config.eos_token_id``."""
+        gen_cfg = getattr(target, "generation_config", None)
+        if gen_cfg is None:
+            return
+        current = gen_cfg.eos_token_id
+        ids = list(current) if isinstance(current, (list, tuple)) else ([current] if current is not None else [])
+        new = [i for i in token_ids if i not in ids]
+        if new:
+            gen_cfg.eos_token_id = ids + new
+            logger.info("%s: generation stops on %s %s as well (was %s)", self.spec.key, what, new, current)
 
     def _suppress_talker_audio(self, model) -> None:
         """Never synthesize speech through an omni model's talker for a text benchmark.
@@ -247,6 +281,65 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
         model, _ = self._loaded
         return get_final_norm(model)
 
+    # -- looped models ---------------------------------------------------
+    #: ``RuntimeConfig.arch`` keys this backend applies.
+    _ARCH_KEYS = ("loop_passes",)
+
+    def _check_passes(self, passes: Any) -> int:
+        loop = self.spec.loop
+        if loop is None:
+            raise ValueError(f"{self.spec.key} is not a looped model: it has no pass count to set")
+        if isinstance(passes, bool) or not isinstance(passes, int) or passes not in loop.choices:
+            raise ValueError(f"{self.spec.key}: loop passes must be one of {list(loop.choices)}; got {passes!r}")
+        return passes
+
+    def _loop_holder(self) -> tuple[Any, str]:
+        """``(config object, attribute)`` of the live pass count.
+
+        The model code reads it at every forward, so a new value takes effect on the
+        next call (checked on Dory and Inkling 2 loop, transformers 5.24.1).
+        """
+        loop = self.spec.loop
+        if loop is None:
+            raise ValueError(f"{self.spec.key} is not a looped model: it has no pass count")
+        model, _ = self._loaded
+        head, _, name = loop.passes_attr.rpartition(".")
+        holder = _read_nested_attr(model.config, head, default=None) if head else model.config
+        if holder is None or not hasattr(holder, name):
+            raise AttributeError(f"{self.spec.key}: the loaded config has no {loop.passes_attr!r} "
+                                 "(spec.loop.passes_attr)")
+        return holder, name
+
+    def _apply_arch(self) -> None:
+        """Write ``runtime.arch`` into the loaded model's config."""
+        if "loop_passes" in self.runtime.arch:
+            holder, name = self._loop_holder()
+            before = getattr(holder, name)
+            setattr(holder, name, self._check_passes(self.runtime.arch["loop_passes"]))
+            logger.info("%s: loop passes (%s) = %s (the checkpoint's: %s)", self.spec.key, name,
+                        getattr(holder, name), before)
+
+    def loop_passes(self) -> "int | None":
+        if self.spec.loop is None:
+            return None
+        holder, name = self._loop_holder()
+        return int(getattr(holder, name))
+
+    def loop_choices(self) -> tuple[int, ...]:
+        return tuple(self.spec.loop.choices) if self.spec.loop is not None else ()
+
+    @contextmanager
+    def at_loop_passes(self, passes: int) -> Iterator[None]:
+        if Capability.LOOP_PASSES not in self.capabilities:
+            raise CapabilityError(analyzer="at_loop_passes", model=repr(self), missing={Capability.LOOP_PASSES})
+        holder, name = self._loop_holder()
+        before = getattr(holder, name)
+        setattr(holder, name, self._check_passes(passes))
+        try:
+            yield
+        finally:
+            setattr(holder, name, before)
+
     # -- lazy load -----------------------------------------------------
     def load(self) -> None:
         import time
@@ -307,6 +400,7 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
                 warnings.warn(msg)
         self._apply_family_shims(model, processor)
         self._hf = (model, processor)
+        self._apply_arch()
         logger.info(
             "loaded %s in %.1fs (capabilities=%s)",
             self.spec.key, time.monotonic() - start, sorted(c.value for c in self.capabilities),
@@ -327,7 +421,9 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
 
         With ``runtime.apply_chat_template`` the prompt becomes one user turn
         rendered through the chat template, carrying ``spec.chat_template_kwargs``
-        (``enable_thinking=False`` for the reasoning checkpoints). Without it —
+        (``enable_thinking=False`` for the reasoning checkpoints) and followed by
+        ``spec.answer_prefix`` (the opening of the answer, where the template has
+        no switch that turns thinking off). Without it —
         the default — the prompt is tokenised verbatim: completion mode, where
         an instruct/thinking model writes its own ``<think>`` block and never
         sees the thinking switch (Qwen3.5-2B ran 8192 tokens that way on a
@@ -344,7 +440,7 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
             add_generation_prompt=True,
             tokenize=False,
             **self.spec.chat_template_kwargs,
-        )
+        ) + self.spec.answer_prefix
 
     def _encode(self, prompt: str):
         import torch  # noqa: F401
@@ -669,7 +765,7 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
                 add_generation_prompt=True,
                 tokenize=False,
                 **self.spec.chat_template_kwargs,
-            )
+            ) + self.spec.answer_prefix
             proc_kwargs = {"text": [text], "return_tensors": "pt"}
             if images:
                 proc_kwargs["images"] = images
@@ -787,6 +883,7 @@ class HFLocalBackend(Backend):
             Capability.HIDDEN_STATES,
             Capability.ATTENTION,
             Capability.GRADIENTS,
+            Capability.LOOP_PASSES,
         }
     )
 

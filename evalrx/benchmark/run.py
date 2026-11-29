@@ -63,6 +63,11 @@ def build_parser(p: argparse.ArgumentParser | None = None) -> argparse.ArgumentP
     p.add_argument("--attn-impl", choices=["sdpa", "eager", "auto"], default=None,
                    help="default: the size's (sdpa; eager for the remote NemotronH code, which has "
                         "no SDPA dispatch). eager is also what attention capture needs")
+    p.add_argument("--loop-passes", type=int, default=None, metavar="N",
+                   help="hf_local, looped models (a spec with a loop block, e.g. dory1.0-4b, tml-d24-varloop): "
+                        "passes over the shared block for every call of the run (default: the checkpoint's own). "
+                        "The count is part of the run's model identity, and the run directory gets a .p<N> "
+                        "suffix so runs at different counts do not share one")
     p.add_argument("--max-new-tokens", type=int, default=None, help="generation cap (default: the task's)")
     p.add_argument("--temperature", type=float, default=None,
                    help="sampling temperature for Stage 0 and every model call (default: 0.6 for llm "

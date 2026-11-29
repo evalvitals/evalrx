@@ -107,6 +107,47 @@ class FakeModel(Model):
         return f"FakeModel(caps={sorted(c.value for c in self.capabilities)})"
 
 
+class LoopedFakeModel(FakeModel):
+    """A black-box looped model: ``answer(prompt, passes) -> str`` scripts what it says at
+    each pass count. ``asked`` records ``(prompt, passes)`` per generate call."""
+
+    def __init__(self, answer, passes: int = 3, choices: tuple = (1, 2, 3, 4, 5),
+                 capabilities: set[Capability] | None = None, **kwargs) -> None:
+        super().__init__(capabilities=capabilities if capabilities is not None
+                         else {Capability.GENERATE, Capability.LOOP_PASSES}, **kwargs)
+        self._answer, self._passes, self._choices = answer, passes, tuple(choices)
+        self.asked: list[tuple[str, int]] = []
+
+    def loop_passes(self):
+        return self._passes
+
+    def loop_choices(self):
+        return self._choices
+
+    def at_loop_passes(self, passes: int):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def held():
+            before, self._passes = self._passes, passes
+            try:
+                yield
+            finally:
+                self._passes = before
+
+        if passes not in self._choices:
+            raise ValueError(f"pass count {passes} is not one of {list(self._choices)}")
+        return held()
+
+    def generate(self, inputs, **kwargs) -> str:
+        prompt = str(getattr(inputs, "prompt", inputs))
+        self.asked.append((prompt, self._passes))
+        return self._answer(prompt, self._passes)
+
+    def __repr__(self) -> str:
+        return f"LoopedFakeModel(passes={self._passes})"
+
+
 def pytest_addoption(parser):
     parser.addoption(
         "--run-gpu", action="store_true", default=False, help="run GPU integration tests"

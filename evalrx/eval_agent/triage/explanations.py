@@ -177,6 +177,14 @@ CARDS: dict[str, tuple[Metric, ...]] = {
     # S: where the stable error sits
     "prompt_threshold": (
         _rate("changed_sensitive", "the answer changes when told not to default to a negative answer"),),
+    "loop_contrast": (
+        Metric("pass_flip_rate", "share of the other pass counts at which the answer differs from the answer at "
+                                 "the run's own count; higher = the answer depends on how many passes the looped "
+                                 "block makes", 0.1),
+        Metric("pass_flip_fewer", "the same share over the counts below the run's own (less computation per "
+                                  "token)", 0.1),
+        Metric("pass_flip_more", "the same share over the counts above the run's own (more computation per "
+                                 "token)", 0.1)),
     "gradcam": (
         Metric("gc_media_grad_share", "share of gradient x activation on the media tokens (at mid depth) of "
                                       "the answer margin; low = the margin hinges on the text", 0.05),

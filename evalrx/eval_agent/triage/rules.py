@@ -149,6 +149,26 @@ LAYERS: tuple[Layer, ...] = (
 )
 
 
+#: Layers only a looped model can answer (``Capability.LOOP_PASSES``). They are not part of
+#: ``LAYERS``: a layer no tool can answer still counts as a coverage unit, so adding one for
+#: every model would change the value of every candidate on the models that cannot run it.
+#: The host adds them for a looped model (:func:`with_loop_layers`), for the triage and its
+#: validation alike.
+LOOP_LAYERS: tuple[Layer, ...] = (
+    Layer("Sp", "S", "does a stable error survive when the model's looped block makes fewer or more passes", (
+        PlanStep("loop_contrast", {}, "Sp", "re-ask at every other pass count of the looped block",
+                 calls_per_case={"generate": 5}, keep_artifacts=("outputs",), needs_answer=True,
+                 caveat="one generation per case and pass count; 5 is the most a registered spec offers"),)),
+)
+
+
+def with_loop_layers(layers: "tuple[Layer, ...]" = LAYERS) -> "tuple[Layer, ...]":
+    """*layers* with :data:`LOOP_LAYERS` placed after the last black-box layer of route S
+    (``Sb``), before its white-box ones: a re-ask costs less than a capture."""
+    at = next((i + 1 for i, x in enumerate(layers) if x.rule_id == "Sb"), len(layers))
+    return (*layers[:at], *LOOP_LAYERS, *layers[at:])
+
+
 def candidate_steps(layers: "tuple[Layer, ...]" = LAYERS) -> list[PlanStep]:
     return [c for layer in layers for c in layer.candidates]
 

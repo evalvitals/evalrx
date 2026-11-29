@@ -86,7 +86,19 @@ def load_model(resolved: Resolved, args, task: T.Task):
         # same model under test rather than a differently-configured one.
         spec = replace(spec, hf_repo=str(args.model_path))
     if args.enable_thinking:
-        spec = replace(spec, chat_template_kwargs={**spec.chat_template_kwargs, "enable_thinking": True})
+        # a spec that answers directly by opening the answer in the prompt (answer_prefix)
+        # thinks again once the prompt stops doing so
+        spec = replace(spec, chat_template_kwargs={**spec.chat_template_kwargs, "enable_thinking": True},
+                       answer_prefix="", answer_stop=())
+    loop_passes = getattr(args, "loop_passes", None)
+    if loop_passes is not None:
+        if spec.loop is None:
+            raise SystemExit(f"--loop-passes: {spec.key} is not a looped model")
+        if loop_passes not in spec.loop.choices:
+            raise SystemExit(f"--loop-passes {loop_passes}: {spec.key} runs with {list(spec.loop.choices)}")
+        if resolved.backend != "hf_local":
+            raise SystemExit("--loop-passes is applied by --backend hf_local; a served model's pass count "
+                             "is set where it is served")
     gen = generation_settings(task, args)
     max_new = gen["max_new_tokens"]
     if resolved.backend == "endpoint":
@@ -155,8 +167,12 @@ def load_model(resolved: Resolved, args, task: T.Task):
     # tokenises the raw prompt — completion mode — and Qwen3.5 opens its own
     # <think> block and runs to the cap (the llm smokes of 2026-08-21).
     runtime = RuntimeConfig(device=device, dtype=args.dtype, attn_impl=attn, max_new_tokens=max_new,
-                            apply_chat_template=True, sampling=sampling)
-    want = {Capability.ATTENTION} if attn == "eager" else set()
+                            apply_chat_template=True, sampling=sampling,
+                            arch={"loop_passes": int(loop_passes)} if loop_passes is not None else {})
+    # eager is asked for the attention capture, except on a looped spec: hf_local withholds
+    # the capture there (see HFLocalModel.__init__), and eager is then only the code path
+    # a model without an SDPA dispatch runs on
+    want = {Capability.ATTENTION} if attn == "eager" and spec.loop is None else set()
     model = compose(spec, "hf_local", runtime, want)
     return model, gen, spec
 
@@ -319,7 +335,11 @@ def ensure_val_manifest(task: T.Task, args) -> Path:
 
 
 def run_dir_for(args, task: T.Task) -> Path:
-    leaf = f"{task.name}.{args.run_tag}" if args.run_tag else task.name
+    leaf = task.name
+    if getattr(args, "loop_passes", None) is not None:
+        leaf += f".p{int(args.loop_passes)}"   # the same model at another pass count is another run
+    if args.run_tag:
+        leaf += f".{args.run_tag}"
     return Path(args.run_dir) / args.model / leaf
 
 
@@ -453,6 +473,18 @@ def _run_config(args, task: T.Task, resolved: Resolved, spec, gen_kwargs: dict, 
         "enable_thinking": bool(args.enable_thinking), "reason_first": bool(task.reason_first),
         "judge_provider": args.judge_provider, "judge_model": args.judge_model,
     }
+
+
+def _arch_state(model, spec) -> dict[str, Any]:
+    """The architecture settings the loaded model runs with, for the run's records and its
+    model identity: ``{"loop_passes": n}`` on a looped spec (read off the live config, so the
+    checkpoint's own count is recorded as well as a ``--loop-passes`` one; ``None`` where the
+    backend cannot tell), ``{}`` on every other spec, so earlier identities hold."""
+    if spec.loop is None:
+        return {}
+    model = getattr(model, "inner_model", model)   # a deployed pipeline (--baseline-spec) wraps the model
+    read = getattr(model, "loop_passes", None)
+    return {"loop_passes": read() if callable(read) else None}
 
 
 def label_samples(task: T.Task, args) -> int:
@@ -776,7 +808,9 @@ def _run_triage(args, task: T.Task, resolved: Resolved, spec, model, gen_kwargs:
     the issues the report supports are frozen and validated once on
     DIAGNOSTIC_VALIDATION (``<run>/validation/``).
     """
+    from evalrx.core.capability import Capability
     from evalrx.eval_agent.triage import explore_confirm_split, run_triage
+    from evalrx.eval_agent.triage.rules import LAYERS, with_loop_layers
     from evalrx.eval_agent.triage.scoring import CostTable
     from evalrx.eval_agent.triage.validation import freeze_issues, partition_bundle, validate
 
@@ -805,6 +839,10 @@ def _run_triage(args, task: T.Task, resolved: Resolved, spec, model, gen_kwargs:
         # the cases keep their ids under another prompt: an observation of the task's own prompt
         # must not be read back for it (the key is absent otherwise, so earlier identities hold)
         identity["prompt_template"] = T.REASON_FIRST
+    arch = _arch_state(model, spec)
+    if arch:
+        # the same weights at another pass count are another model under test
+        identity["arch"] = arch
     explainer = _triage_explainer(args, spec) if args.triage_explanations == "judge" else None
     if explainer is None:
         ctx.config.update(m1_policy="triage_active", judge_provider=None, judge_model=None)  # none was built
@@ -833,6 +871,13 @@ def _run_triage(args, task: T.Task, resolved: Resolved, spec, model, gen_kwargs:
                   n_needs_counterfactual=task.kind in ("yes_no", "multiple_choice_letter"),
                   task_kind=task.kind, answer_fn=T.answer_key, agree_fn=T.same_answer, analyzer_kwargs=extras, price_fn=_price_fn(spec),
                   per_call_generation=sampling is not None, chunk=int(args.triage_chunk))
+    layers = LAYERS
+    if Capability.LOOP_PASSES in (getattr(model, "capabilities", None) or ()):
+        # a looped model with a pass count to set: route S also asks whether the error
+        # survives at the other counts (every other model keeps the rules as they are)
+        layers = with_loop_layers(LAYERS)
+        extras["loop_contrast"] = {"score_fn": T.score_case}
+    shared["layers"] = layers
     report = run_triage(
         model, explore, out_dir=run_dir / "probing", model_identity=identity,
         n_fail=args.triage_n_fail, max_fail=args.triage_max_fail, max_actions=args.triage_max_actions,
@@ -856,7 +901,7 @@ def _run_triage(args, task: T.Task, resolved: Resolved, spec, model, gen_kwargs:
     name = report_name(args.triage_scheduler, explainer is not None)
     checked = None
     if args.triage_validate:
-        checked = validate(model, explore, validation, {name: freeze_issues(report)}, {name: report},
+        checked = validate(model, explore, validation, {name: freeze_issues(report, layers)}, {name: report},
                            out_dir=run_dir / "validation", model_identity=identity, bundle=bundle,
                            budget_sec=float(args.triage_validation_budget_sec), run_logger=ctx.logger, **shared)
     ctx.finalize()
@@ -921,7 +966,8 @@ def run(args, task: T.Task, resolved: Resolved) -> int:
             # same style as examples/m1_m5/qwen_loop_claude, instead of verbose's
             # raw "[M1] probe cycle=0" one-liners.
             run_dir / "logs", narrate=True,
-            config=_run_config(args, task, resolved, spec, gen_kwargs, manifest, rows, len(candidates)),
+            config={**_run_config(args, task, resolved, spec, gen_kwargs, manifest, rows, len(candidates)),
+                    **_arch_state(raw_model, spec)},
         )
         candidates = list(candidates)
         discovery_model = InstrumentedModel(
@@ -945,6 +991,7 @@ def run(args, task: T.Task, resolved: Resolved) -> int:
         "n_pass": discovery.n_pass, "n_fail": discovery.n_fail, "n_unknown": discovery.n_unknown,
         "accuracy": round(accuracy, 4), "seconds": round(elapsed, 1),
         "generation_kwargs": gen_kwargs, "enable_thinking": bool(args.enable_thinking),
+        **_arch_state(raw_model, spec),
         "manifest": str(manifest), "limit": limit,
         "label_samples": label_samples(task, args), "n_split": _split_votes(cases),
         # what the provider counted for the discovery pass (API models only)

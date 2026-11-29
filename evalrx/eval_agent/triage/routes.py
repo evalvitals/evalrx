@@ -755,6 +755,26 @@ def _contrast_values(obs: Observation, case: Any, answer_fn: AnswerFn, agree_fn:
     return out
 
 
+def _pass_values(obs: Observation, changed: dict[str, float]) -> dict[str, float]:
+    """``loop_contrast``: the share of the other pass counts at which the answer differs from
+    the answer at the run's own count, over all of them, over those below it and over those
+    above it. *changed* holds ``changed_p<n>`` per count whose answers were both readable
+    (:func:`_contrast_values`); a count without one is left out of its share, and a share
+    with no count behind it is not reported."""
+    findings = obs.findings or {}
+    base = findings.get("base_passes")
+    counts = {name: int(n) for name, n in (findings.get("passes") or {}).items() if name != "baseline"}
+    if base is None:
+        return {}
+    out: dict[str, float] = {}
+    for field, keep in (("pass_flip_rate", lambda n: True), ("pass_flip_fewer", lambda n: n < base),
+                        ("pass_flip_more", lambda n: n > base)):
+        flags = [changed[f"changed_{name}"] for name, n in counts.items() if keep(n) and f"changed_{name}" in changed]
+        if flags:
+            out[field] = sum(flags) / len(flags)
+    return out
+
+
 def follow_up_values(evidence: StepEvidence, case: Any, answer_fn: "AnswerFn | None" = None,
                      agree_fn: "AgreeFn | None" = None) -> dict[str, Any]:
     """One case's numeric readings from a follow-up step, or why there are none."""
@@ -768,6 +788,11 @@ def follow_up_values(evidence: StepEvidence, case: Any, answer_fn: "AnswerFn | N
     if evidence.step.analyzer == "prompt_contrast":
         values.update(_contrast_values(obs, case, answer_fn or default_answer, agree_fn or exact_answer,
                                        asks_for_text=evidence.step.min_output_tokens > 0))
+    elif evidence.step.analyzer == "loop_contrast":
+        # the same shape with pass counts for strategies: an answer moved off the run's own count
+        moved = _contrast_values(obs, case, answer_fn or default_answer, agree_fn or exact_answer)
+        values.update(moved)
+        values.update(_pass_values(obs, moved))
     if not values:
         return {"state": UNTESTED, "action_id": obs.action_id, "reason": obs.missing.get(cid, "no per_case row")}
     return {"state": "measured", "action_id": obs.action_id, "values": values}

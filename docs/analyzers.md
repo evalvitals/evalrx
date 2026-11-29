@@ -18,7 +18,7 @@ model, not by a black-box / white-box label.
 <!-- BEGIN GENERATED: analyzer-index -->
 | Category | Package | Analyzers | Stubs |
 |---|---|---|---|
-| [Perturbation](#perturbation) | `perturbation/` | 9 | 0 |
+| [Perturbation](#perturbation) | `perturbation/` | 10 | 0 |
 | [Uncertainty](#uncertainty) | `uncertainty/` | 6 | 0 |
 | [Hallucination](#hallucination) | `hallucination/` | 5 | 2 |
 | [Attention](#attention) | `attention/` | 4 | 0 |
@@ -29,7 +29,7 @@ model, not by a black-box / white-box label.
 | [Weights](#weights) | `weights/` | 3 | 0 |
 | [Reasoning](#reasoning) | `reasoning/` | 7 | 0 |
 | [Agent](#agent) | `agent/` | 7 | 0 |
-| **Total** | | **57** | **2** |
+| **Total** | | **58** | **2** |
 <!-- END GENERATED -->
 
 How to read the columns:
@@ -64,6 +64,7 @@ these run on API models too; the cost is the number of extra model calls per cas
 | CoT faithfulness | `cot_faithfulness` | `GENERATE` | text + image | [Lanham et al. 2023](https://arxiv.org/abs/2307.13702) | ✓ |
 | Context Shapley | `context_shap` | `GENERATE` | text + image | [Goldshmidt & Horovicz 2024](https://arxiv.org/abs/2407.10114); [Cohen-Wang et al. 2024](https://arxiv.org/abs/2409.00729) | ✓ |
 | Perturbation battery | `perturbation_battery` | `GENERATE` | text + image | [Mirzadeh et al. 2025](https://arxiv.org/abs/2410.05229) | ✓ |
+| Pass-count contrast (looped models) | `loop_contrast` | `GENERATE` + `LOOP_PASSES` | text + image | — | ✓ |
 <!-- END GENERATED -->
 
 ### Uncertainty
@@ -322,6 +323,7 @@ chat template renders tools, which grants `TOOL_CALLS` on the local backend) and
 | `gemma-3-1b-it` | `gemma3` | text | — | tied embeddings |
 | `nemotron-3-nano-4b` | `nemotron_h` | text | reasoning | hybrid Mamba / attention stack |
 | `nemotron-3-nano-4b-fp8` | `nemotron_h` | text | reasoning | endpoint only (FP8 export) |
+| `dory1.0-4b` | `dory` | text | reasoning | looped: 8 input + 20 recurrent + 8 output layers, 1 to 4 loops; normalized GPT; black-box analyzers only for now |
 <!-- END GENERATED -->
 
 ### Vision-language models
@@ -349,6 +351,8 @@ chat template renders tools, which grants `TOOL_CALLS` on the local backend) and
 | `llava-1.5-7b-hf` | `llava` | text + image | — | reference architecture for ViCrop |
 | `instructblip-vicuna-7b` | `instructblip` | text + image | — | reference Q-Former architecture |
 | `qwen3.5-0.8b-vl` | `qwen3_5` | text + image | reasoning, tool calling | hybrid linear / full attention stack; smallest Qwen3.5 VLM (fast white-box checks) |
+| `inkling-2-mini` | `inkling2_loop` | text + image | MoE, reasoning | looped: layers 6 to 17 of 24, fixed at 3 passes; black-box analyzers only for now |
+| `tml-d24-varloop` | `inkling2_loop` | text + image | MoE, reasoning | looped: layers 6 to 17 of 24, 1 to 5 passes; black-box analyzers only for now |
 <!-- END GENERATED -->
 
 ### Audio and omni models

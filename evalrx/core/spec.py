@@ -125,6 +125,34 @@ class JaxSpec:
 
 
 @dataclass(frozen=True)
+class LoopSpec:
+    """A weight-tied ("looped") decoder: one block of layers runs several times per token.
+
+    Its presence on a spec declares the architecture. As everywhere in this
+    module the fields are config attribute NAMES and hints, never baked values:
+    the backend reads the pass count and the block's bounds off the live config.
+    ``passes_attr`` is the knob a run may turn (``RuntimeConfig.arch["loop_passes"]``,
+    checked against ``choices``). The block's bounds are for the white-box side,
+    which has to tell which layer runs at which step of a forward pass: a looped
+    model returns one hidden state and one attention map per layer EXECUTION,
+    and a hook on a looped layer fires once per pass.
+    """
+
+    passes_attr: str                          # config path of the pass count, e.g. "text_config.loop_num_passes"
+    choices: tuple[int, ...]                  # pass counts the checkpoint may run with
+    trained: tuple[int, ...] = ()             # pass counts its card says it was trained at; () = the card does not say
+    start_attr: Optional[str] = None          # config path: index of the first looped layer
+    end_attr: Optional[str] = None            # config path: one past the last looped layer ...
+    length_attr: Optional[str] = None         # ... or the number of looped layers, whichever the config has
+    carry: str = ""                           # how one pass hands its state to the next (a note for readers)
+
+    @property
+    def variable(self) -> bool:
+        """More than one pass count to choose from (a fixed-pass checkpoint has no knob)."""
+        return len(self.choices) > 1
+
+
+@dataclass(frozen=True)
 class ModelSpec:
     """Per-model identity, reused across every backend.
 
@@ -154,6 +182,20 @@ class ModelSpec:
     audio: Optional[AudioSpec] = None          # not None -> "audio" modality (omni)
     video: bool = False                         # True -> "video" modality (omni)
     jax: Optional["JaxSpec"] = None            # not None -> runnable on the jax_local backend
+    loop: Optional["LoopSpec"] = None          # not None -> a block of layers runs several times per token
+    #: Text appended to the rendered generation prompt (hf_local, generate /
+    #: logprobs / forward; not the tool-calling ``chat``). For a model whose
+    #: template has no thinking switch: the prompt then opens the answer
+    #: itself, so the first generated token is the first answer token.
+    answer_prefix: str = ""
+    #: Token strings that close the answer ``answer_prefix`` opens: generation stops on
+    #: them as well as on the checkpoint's own end tokens. Read only with a prefix.
+    answer_stop: tuple[str, ...] = ()
+    #: Reserved, not read yet: import string ``"pkg.module:factory"`` of a decoder-stack
+    #: adapter for an architecture the generic white-box access cannot lay out (several
+    #: residual copies per position, layers that are not one module each), in the manner
+    #: of ``JaxSpec.adapter``.
+    stack_adapter: Optional[str] = None
     api_only: bool = False                      # closed weights -> only the api backend
     caveats: tuple[str, ...] = ()               # honest, human-readable gotchas
 
