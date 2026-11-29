@@ -4,12 +4,21 @@
 
 ### See why your model fails — and verify what fixes it.
 
+[![Demo report](https://img.shields.io/badge/Demo_report-live-39A96B?style=for-the-badge)](https://evalvitals.github.io/evalrx/demo/)
+[![PyPI package](https://img.shields.io/pypi/v/evalrx?label=PyPI%20package&color=3D8DFF&style=for-the-badge)](https://pypi.org/project/evalrx/)
+
+[![Paper](https://img.shields.io/badge/arXiv-paper-b31b1b.svg)](https://arxiv.org/pdf/2610.25767)
+[![Python versions](https://img.shields.io/pypi/pyversions/evalrx?color=3D8DFF)](https://pypi.org/project/evalrx/)
+[![Docs](https://img.shields.io/badge/docs-live-3D8DFF)](https://evalvitals.github.io/evalrx/overview/)
+[![CI](https://github.com/evalvitals/evalrx/actions/workflows/ci.yml/badge.svg)](https://github.com/evalvitals/evalrx/actions/workflows/ci.yml)
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-39A96B)](LICENSE)
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/figures/model-health-teaser-dark.svg">
   <img src="docs/assets/figures/model-health-teaser.svg" alt="A model-health signal enters a loop that probes, explains, verifies, and repairs the model." width="720">
 </picture>
 
-[Quickstart](docs/getting_started.md) · [Live demo](https://evalvitals.github.io/evalrx/demo/) · [Documentation](https://evalvitals.github.io/evalrx/overview/) · [Paper](https://arxiv.org/pdf/2610.25767)
+[Quickstart](docs/getting_started.md) · [Examples](examples/README.md) · [GitHub](https://github.com/evalvitals/evalrx)
 
 </div>
 
