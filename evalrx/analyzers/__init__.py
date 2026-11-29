@@ -13,6 +13,7 @@ self-registers on import.  Categories (full tables: docs/analyzers.md):
     attribution/    Grad-CAM / Chefer generic-attention            — GRADIENTS
     lens/           logit-lens / tuned-lens / layer contrast /
                     head logit attribution / patchscope / embed-lens — HIDDEN_STATES
+                    pass lens (looped models)                      — LOGITS + LOOP_PASSES
     patching/       causal tracing / attribution patching /
                     path patching / attention knockout /
                     attention sensitivity / temperature            — HIDDEN_STATES / ATTENTION (write)
@@ -22,6 +23,7 @@ self-registers on import.  Categories (full tables: docs/analyzers.md):
                     contamination                                  — GENERATE
     weights/        weight-edit structure / weight-edit audit
                     (controls + steering comparison)               — LOGITS (weights, write)
+    routing/        router usage (mixture-of-experts models)       — ROUTING
     agent/          loop / ignored-obs / first-error / rubric /
                     counterfactual / reliability / tool-SHAP       — Trajectory
 
@@ -42,6 +44,7 @@ from evalrx.analyzers import (  # noqa: F401  -- import to self-register
     patching,
     perturbation,
     reasoning,
+    routing,
     uncertainty,
     weights,
 )

@@ -53,6 +53,7 @@ FAMILY_QUESTIONS: dict[str, str] = {
     "lens": "What do intermediate states predict, layer by layer?",
     "causal": "Which internal route carries the effect, measured by intervening on it?",
     "geometry": "How are cases arranged in representation space?",
+    "routing": "Which experts does a mixture-of-experts model send its tokens to?",
     "weight_edit": "What does a direct weight edit change, and is the change specific?",
     "agent": "Where does a multi-step agent run go wrong?",
 }

@@ -24,6 +24,16 @@ A looped stack:
   so a forward makes 10 layer executions. Text-only, images as placeholder
   tokens like ``"qwen3_next"``. The module carries the ``LoopSpec`` mark the
   ``hf_local`` backend leaves, and the handle has the pass-count knob.
+* ``"inkling2_loop"`` — a real Inkling 2 loop text model (transformers 5.24+,
+  see :data:`HAS_INKLING_LOOP`): 6 layer modules, layers 2 and 3 looped 3 times
+  (10 layer executions), 1 to 5 passes. Every layer is a mixture of experts
+  (8 experts, 2 per token) and reads block states and messages besides its
+  hidden state, so residual patches are refused on it.
+
+Mixture-of-experts stacks (:data:`MOE_FAMILIES`): ``"inkling2_loop"`` and
+``"qwen3_moe"`` (a plain Qwen3-MoE text model, 8 experts, 2 per token). Their
+handles carry ``Capability.ROUTING`` and the router's path, as ``hf_local``
+does for a spec with ``is_moe``.
 
 Images are 16×16 PIL images: 8×8 patches of 2 px, merged 2×2 → 16 image tokens.
 """
@@ -56,13 +66,20 @@ HAS_QWEN3_5 = hasattr(transformers, "Qwen3_5ForConditionalGeneration")
 #: Families whose stack mixes softmax and linear attention.
 HYBRID_FAMILIES = ("qwen3_next",) + (("qwen3_5",) if HAS_QWEN3_5 else ())
 HAS_DORY = hasattr(transformers, "DoryForCausalLM")
+HAS_INKLING_LOOP = hasattr(transformers, "Inkling2LoopForCausalLM")
 #: Families whose stack loops over a block of its layers.
-LOOPED_FAMILIES = ("dory",) if HAS_DORY else ()
+LOOPED_FAMILIES = (("dory",) if HAS_DORY else ()) + (("inkling2_loop",) if HAS_INKLING_LOOP else ())
+#: Families whose layers route each token to a few of several experts.
+MOE_FAMILIES = ("qwen3_moe",) + (("inkling2_loop",) if HAS_INKLING_LOOP else ())
 #: Families without a vision tower: images enter as placeholder tokens only.
-TEXT_ONLY_FAMILIES = ("qwen3_next", "dory")
+TEXT_ONLY_FAMILIES = ("qwen3_next", "dory", "inkling2_loop", "qwen3_moe")
 #: The tiny Dory's loop layout, as the registered spec declares it.
 DORY_LOOP = LoopSpec(passes_attr="n_recurrent_loops", choices=(1, 2, 3, 4), start_attr="n_input_layers",
                      length_attr="n_recurrent_layers")
+#: The tiny Inkling 2 loop's (the text model's own config, so no ``text_config.`` prefix).
+INKLING_LOOP = LoopSpec(passes_attr="loop_num_passes", choices=(1, 2, 3, 4, 5), start_attr="loop_layer_index_start",
+                        end_attr="loop_layer_index_end")
+LOOPS = {"dory": DORY_LOOP, "inkling2_loop": INKLING_LOOP}
 
 # These models are tiny; on a many-core box torch's default one-thread-per-core
 # turns every matmul into scheduling contention (minutes instead of seconds).
@@ -123,6 +140,29 @@ def _build(family: str) -> Any:
         module.config._attn_implementation = "eager"
         mark_looped(module, DORY_LOOP)
         return module
+    elif family == "inkling2_loop":
+        cfg = transformers.Inkling2LoopTextConfig(
+            vocab_size=VOCAB, unpadded_vocab_size=VOCAB, hidden_size=32, num_hidden_layers=6,
+            num_attention_heads=4, num_key_value_heads=2, head_dim=8, swa_num_attention_heads=4,
+            swa_num_key_value_heads=2, swa_head_dim=8, sliding_window_size=64, d_rel=4, rel_extent=64,
+            max_position_embeddings=512, moe_intermediate_size=16, n_routed_experts=8, num_experts_per_tok=2,
+            n_layers_per_attn_res_block=2, loop_layer_index_start=2, loop_layer_index_end=4, loop_num_passes=3,
+            loop_gate_rank=4, pad_token_id=0, bos_token_id=1, eos_token_id=2)
+        module = transformers.Inkling2LoopForCausalLM(cfg).eval()
+        # The default init leaves some of the loop's gates at zero, so a later pass would
+        # repeat the first one. Every parameter gets noise: the passes then differ.
+        generator = torch.Generator().manual_seed(1)
+        with torch.no_grad():
+            for parameter in module.parameters():
+                parameter.add_(0.2 * torch.randn(parameter.shape, generator=generator, dtype=parameter.dtype))
+        module.config._attn_implementation = "eager"
+        mark_looped(module, INKLING_LOOP)
+        return module
+    elif family == "qwen3_moe":
+        cfg = transformers.Qwen3MoeConfig(
+            **text, head_dim=8, moe_intermediate_size=16, num_experts=8, num_experts_per_tok=2,
+            decoder_sparse_step=1, norm_topk_prob=True)
+        cls = transformers.Qwen3MoeForCausalLM
     else:  # pragma: no cover - test helper misuse
         raise ValueError(family)
     return cls._from_config(cfg, attn_implementation="eager").eval()
@@ -157,12 +197,15 @@ class TinyVLM(Model):
             caps.add(Capability.GRADIENTS)
         if family in LOOPED_FAMILIES:
             caps.add(Capability.LOOP_PASSES)
+        if family in MOE_FAMILIES:
+            caps.add(Capability.ROUTING)
         self.capabilities = frozenset(caps)
         self.modalities = frozenset({"text", "image"})
         if family in HYBRID_FAMILIES and attn_semantics is AttnSemantics.STANDARD:
             attn_semantics = AttnSemantics.HYBRID_SPARSE  # what the real specs declare
         self.family = family
-        self.spec = SimpleNamespace(key=f"tiny-{family}", attn_semantics=attn_semantics)
+        self.spec = SimpleNamespace(key=f"tiny-{family}", attn_semantics=attn_semantics,
+                                    module_paths=SimpleNamespace(router="mlp.gate" if family in MOE_FAMILIES else None))
         self._hf = (_build(family), CharTokenizer())
         self.n_forwards = 0
 
@@ -175,19 +218,22 @@ class TinyVLM(Model):
 
     # -- the pass count of a looped family (what hf_local offers on a LoopSpec) --
     def loop_choices(self) -> tuple:
-        return DORY_LOOP.choices if self.family in LOOPED_FAMILIES else ()
+        return LOOPS[self.family].choices if self.family in LOOPED_FAMILIES else ()
 
     def loop_passes(self) -> "int | None":
-        return self._hf[0].config.n_recurrent_loops if self.family in LOOPED_FAMILIES else None
+        if self.family not in LOOPED_FAMILIES:
+            return None
+        return getattr(self._hf[0].config, LOOPS[self.family].passes_attr)
 
     @contextmanager
     def at_loop_passes(self, passes: int):
-        config = self._hf[0].config
-        before, config.n_recurrent_loops = config.n_recurrent_loops, passes
+        config, name = self._hf[0].config, LOOPS[self.family].passes_attr
+        before = getattr(config, name)
+        setattr(config, name, passes)
         try:
             yield
         finally:
-            config.n_recurrent_loops = before
+            setattr(config, name, before)
 
     def unembed_weight(self):
         head = self._hf[0].get_output_embeddings()

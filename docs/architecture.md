@@ -230,7 +230,9 @@ the count and the counts the checkpoint may run with (`dory1.0-4b`: 1 to 4;
 - A spec with more than one count grants `Capability.LOOP_PASSES`, and
   `model.at_loop_passes(n)` is a context manager that runs the calls inside it at
   `n` passes and then restores the count. `loop_contrast` uses it to re-ask each
-  case at every other count.
+  case at every other count, and `pass_lens` to read the answer token's
+  distribution at each count (a run at `k` passes is the run's own pass `k` read
+  through the output section).
 - A looped forward returns one hidden state and one attention map per layer
   execution, not per layer module, and a hook on a looped layer fires once per
   pass. White-box reads and edits are therefore addressed by execution step:

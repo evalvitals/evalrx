@@ -241,6 +241,10 @@ _SKIPPED_REASON: dict[str, str] = {
     "embed_lens":         "needs a live torch module; see test_intervention_analyzers.py",
     "attention_sensitivity": "needs a live torch module; see test_intervention_analyzers.py",
     "head_attribution":   "needs a live torch module; see test_intervention_analyzers.py",
+    # Read a real looped / mixture-of-experts stack (the pass count of the live config,
+    # a hook on each layer's router); their contracts run against tiny real models.
+    "pass_lens":    "needs a real looped model; see test_pass_lens.py",
+    "router_usage": "needs a live mixture-of-experts module; see test_router_usage.py",
     # Weight-edit analyzers take the edit as a constructor argument and write it
     # into a live torch module. Their result contract runs against a model with
     # a planted defect in test_weight_edit_analyzers.py.

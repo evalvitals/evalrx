@@ -23,13 +23,14 @@ model, not by a black-box / white-box label.
 | [Hallucination](#hallucination) | `hallucination/` | 5 | 2 |
 | [Attention](#attention) | `attention/` | 4 | 0 |
 | [Attribution](#attribution) | `attribution/` | 2 | 0 |
-| [Lens](#lens) | `lens/` | 6 | 0 |
+| [Lens](#lens) | `lens/` | 7 | 0 |
 | [Patching](#patching) | `patching/` | 6 | 0 |
 | [Geometry](#geometry) | `geometry/` | 2 | 0 |
 | [Weights](#weights) | `weights/` | 3 | 0 |
+| [Routing](#routing) | `routing/` | 1 | 0 |
 | [Reasoning](#reasoning) | `reasoning/` | 7 | 0 |
 | [Agent](#agent) | `agent/` | 7 | 0 |
-| **Total** | | **58** | **2** |
+| **Total** | | **60** | **2** |
 <!-- END GENERATED -->
 
 How to read the columns:
@@ -151,6 +152,15 @@ On Qwen3.5-0.8B the input is not in vocabulary space (90% recurring, object
 grounding at chance); `layer=0.9` reads the same lens deep, where 87% of image
 tokens are specific and the queried object is grounded (POPE AUROC 0.76).
 
+`pass_lens` is for a looped model (`LOGITS` + `LOOP_PASSES`). It reads the answer
+token's probability after each number of passes over the shared block, one
+forward per count, decoded by the model's own output layers: at which pass the
+answer forms, whether it is settled at the run's count, and whether fewer or
+more passes favour it more. A run at `k` passes is the run's own pass `k` read
+through the output section, because a pass does not know how many passes follow
+it (the states are equal, checked on Dory and the Inkling 2 loop). The other
+lenses read the same states at every step without the output section.
+
 <!-- BEGIN GENERATED: analyzers/lens -->
 | Analyzer | Key | Requires | Modality | Paper | Status |
 |---|---|---|---|---|---|
@@ -160,6 +170,7 @@ tokens are specific and the queried object is grounded (POPE AUROC 0.76).
 | Head logit attribution | `head_attribution` | `HIDDEN_STATES` + `LOGITS` | text + image | [Elhage et al. 2021](https://transformer-circuits.pub/2021/framework/index.html); [Wang et al. 2023](https://arxiv.org/abs/2211.00593) | ✓ |
 | Patchscope | `patchscope` | `HIDDEN_STATES` + `LOGITS` | text + image + audio + video | [Ghandeharioun et al. 2024](https://arxiv.org/abs/2401.06102) | ✓ |
 | EmbedLens | `embed_lens` | `HIDDEN_STATES` | **image** + **audio** + **video** | [Fan et al. 2026](https://arxiv.org/abs/2603.00510) | ✓ |
+| Pass lens (looped models) | `pass_lens` | `LOGITS` + `LOOP_PASSES` | text + image + audio + video | — | ✓ |
 <!-- END GENERATED -->
 
 ### Patching
@@ -248,6 +259,28 @@ repetition loops.
 | Weight-edit structure | `weight_edit_structure` | `LOGITS` | text | [Takehi et al. 2026 (WSP)](https://rikiyat.github.io/blog/weight-space-programming/) | ✓ |
 | Weight-edit audit | `weight_edit_audit` | `LOGITS` | text | [Takehi et al. 2026 (WSP)](https://rikiyat.github.io/blog/weight-space-programming/); [Zhang et al. 2026 (EditLens)](https://xxlya.github.io/editlens/) | ✓ |
 | Weight-edit continuation audit | `weight_edit_continuation_audit` | `LOGITS` | text | [Takehi et al. 2026 (WSP)](https://rikiyat.github.io/blog/weight-space-programming/); [Zhang et al. 2026 (EditLens)](https://xxlya.github.io/editlens/) | ✓ |
+<!-- END GENERATED -->
+
+### Routing
+
+`evalrx/analyzers/routing/`: which experts a mixture-of-experts decoder sends its
+tokens to (`ROUTING`: a local model whose spec locates the router, `is_moe` with
+`ModulePaths.router`). A hook on each layer's router reads its scores and the
+experts it chose, per execution step, so a looped layer is read once per pass.
+Nothing is edited.
+
+`router_usage` describes the choices: how evenly a layer's experts are used, the
+weight of a token's strongest expert, whether media tokens and text tokens go to
+different experts, and whether FAIL and PASS cases do (next to the same number
+with the labels shuffled). On a looped model it also reports how many of a
+token's experts a looped layer chooses again in the next pass, beside the overlap
+two unrelated choices would have. It says where tokens went, not what an expert
+computes.
+
+<!-- BEGIN GENERATED: analyzers/routing -->
+| Analyzer | Key | Requires | Modality | Paper | Status |
+|---|---|---|---|---|---|
+| Router usage (mixture of experts) | `router_usage` | `ROUTING` | text + image + audio + video | — | ✓ |
 <!-- END GENERATED -->
 
 ### Reasoning

@@ -6,6 +6,50 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — pass lens (looped models) and router usage (mixture-of-experts models)
+
+Two read-only analyzers and the capability the second one needs.
+
+- `pass_lens` (`LOGITS` + `LOOP_PASSES`): the next-token distribution at the end of the
+  prompt at every pass count, one forward per count, against a target fixed at the run's
+  own count (`prediction` or `gold`). Per case: the target's probability and margin per
+  count, the first count at which it ranks first (`pl_formed_pass`), the count from which
+  it stays first (`pl_settled_pass`), the gain at the best count below and above the run's
+  (`pl_gain_fewer`, `pl_gain_more`), how often the first-ranked token moves
+  (`pl_top1_flip_rate`) and the largest shift of the distribution (`pl_kl_max`).
+  A run at `k` passes is the run's own pass `k` read through the output section: a pass
+  does not know how many follow it, and the hidden states up to the end of pass `k` are
+  equal in a `k`-pass run and in a run at the largest count (difference 0.0 on Dory 1.0 4B
+  at 1 to 4 loops and on TML-d24-varloop at 1 to 5 passes, bf16, 3 cases each).
+  It reads the first generated token, like the other lenses: where the output reasons
+  before it answers, that token starts the reasoning. On 14 GSM8K cases Dory's first token
+  is the same at every count for that reason. On the 26 ChartQA cases of a triage sample of
+  TML-d24-varloop (run at 3 passes) the gold answer's first token ranks first at some
+  count for 12 of the 13 PASS cases (for 10 of them from the first pass on) and for 3 of
+  the 13 FAIL cases; the first-ranked token moves at 35% of the other counts for FAIL
+  cases and 6% for PASS cases.
+- `Capability.ROUTING`: a mixture-of-experts decoder whose routing can be read. `hf_local`
+  grants it to a spec with `is_moe` and `ModulePaths.router` (the Qwen3-MoE, Qwen3-VL-MoE,
+  Qwen3-Omni and Inkling 2 loop specs). It counts as a stack capability, so an analyzer
+  that needs it runs on a looped model only when it addresses execution steps.
+- `analyzers/_internals/routing.py`: `routing_capture` hooks each layer's router and keeps
+  its scores, the experts it chose and their weights per execution step. The choice is the
+  model's own where the router returns it (transformers 5; the Inkling 2 loop router adds
+  a correction to the scores before it picks); a router that is a bare linear layer
+  (Qwen3-MoE on transformers 4) is read as its layer reads it, top-k of the softmax.
+- `router_usage` (`ROUTING`), in the new package `analyzers/routing/`: per case, how evenly
+  the experts are used, the share of experts used, the weight of a token's strongest
+  expert, how differently media and text tokens are routed, and on a looped model how many
+  of a token's experts a looped layer chooses again in the next pass, beside the overlap
+  of two unrelated choices. For the batch: the same per step, and the FAIL / PASS
+  difference in expert load next to the same number with the labels shuffled.
+  On the same 26 ChartQA cases of TML-d24-varloop (128 experts, 8 per token, 48 layer
+  executions): a looped layer keeps 59% of a token's experts from one pass to the next
+  (unrelated choices: 3%), media and text tokens differ by 0.36 (Jensen-Shannon, 0 to 1),
+  and FAIL and PASS cases do not differ in expert load (0.0062 against 0.0066 with shuffled
+  labels).
+- Neither is part of the triage rules.
+
 ### Changed — white-box reads and edits are addressed by execution step
 
 A looped forward returns one hidden state and one attention map per layer execution (Dory:

@@ -33,6 +33,9 @@ class Capability(str, Enum):
     #: call (``Model.at_loop_passes``): the same weights answer with less or more
     #: computation per token.
     LOOP_PASSES = "loop_passes"
+    #: A mixture-of-experts decoder whose routing can be read: which experts each layer
+    #: execution sent each token to (``analyzers/_internals/routing.py``).
+    ROUTING = "routing"
 
     def __repr__(self) -> str:  # pragma: no cover - cosmetic
         return f"Capability.{self.name}"
@@ -40,7 +43,7 @@ class Capability(str, Enum):
 
 #: Capabilities through which an analysis reads or edits the decoder layer by layer.
 STACK_CAPABILITIES = frozenset({Capability.ATTENTION, Capability.HIDDEN_STATES, Capability.LOGITS,
-                                Capability.GRADIENTS})
+                                Capability.GRADIENTS, Capability.ROUTING})
 
 
 class CapabilityError(RuntimeError):

@@ -102,6 +102,10 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
         # LOOP_PASSES: more than one pass count to choose from.
         if spec.loop is not None and spec.loop.variable:
             caps.add(Capability.LOOP_PASSES)
+        # ROUTING: a mixture of experts whose router the spec locates (a hook on it reads
+        # the routing of every layer execution).
+        if spec.is_moe and spec.module_paths.router:
+            caps.add(Capability.ROUTING)
         self.capabilities = frozenset(caps)
         unknown = sorted(set(runtime.arch) - set(self._ARCH_KEYS))
         if unknown:
@@ -937,6 +941,7 @@ class HFLocalBackend(Backend):
             Capability.ATTENTION,
             Capability.GRADIENTS,
             Capability.LOOP_PASSES,
+            Capability.ROUTING,
         }
     )
 
