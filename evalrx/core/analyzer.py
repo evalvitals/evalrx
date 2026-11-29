@@ -122,8 +122,9 @@ def looped_stack_gap(analyzer: Any, model: Any) -> "str | None":
         looped = False
     if not looped:
         return None
-    return ("the model loops over a block of its decoder layers and this analysis indexes the "
-            "decoder by layer module; it has not been moved to execution steps")
+    return getattr(analyzer, "looped_stack_reason", "") or (
+        "the model loops over a block of its decoder layers and this analysis indexes the "
+        "decoder by layer module; it has not been moved to execution steps")
 
 
 class Analyzer(ABC):
@@ -185,6 +186,9 @@ class Analyzer(ABC):
     #: runs only when it sets this (:func:`looped_stack_gap`). It changes nothing on a
     #: plain decoder, where a step is a layer.
     execution_steps: bool = False
+    #: For an analysis that stays closed on a looped model because its premise does not hold
+    #: there (not because nobody moved it): the reason, reported in place of the generic one.
+    looped_stack_reason: str = ""
     #: True when the analysis overwrites the residual stream entering a layer. On an
     #: architecture whose layers read other state besides that hidden state (Inkling 2:
     #: block states, the previous pass's messages) such a write replaces part of what the

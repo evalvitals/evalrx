@@ -13,6 +13,12 @@ unembedding. The norm is not linear, so — as is standard — its scale is FROZ
 at the clean final residual: RMSNorm becomes ``x ↦ s ⊙ x`` with
 ``s = w_eff / rms(x_final)``. ``w_eff`` is read off the module itself
 (``norm(1)``), which covers Llama/Qwen ``w`` and Gemma ``1 + w`` alike.
+
+On a looped stack a mixer runs once per pass. :func:`mixer_hooks` addresses the
+mixer outputs by execution step (:mod:`.sites`), like every other read and
+write here. :func:`head_capture` serves direct logit attribution, which needs
+a residual stream that is the sum of the heads' and MLPs' writes; the looped
+models carry state around the block instead, so it refuses a looped stack.
 """
 
 from __future__ import annotations
@@ -22,6 +28,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Iterator
 
 from evalrx.analyzers._internals.access import decoder_stack, torch_module
+from evalrx.analyzers._internals.sites import StepClock
 
 if TYPE_CHECKING:
     from evalrx.core.model import Model
@@ -70,6 +77,12 @@ def head_capture(model: "Model", position: int = -1, *, analyzer: str = "head ca
 
     module = torch_module(model, analyzer)
     stack = decoder_stack(module)
+    if stack.plan.looped:
+        raise ValueError(
+            f"{analyzer}: direct logit attribution reads the final residual as the sum of every "
+            "head's and MLP's write. This stack loops over a block of its layers and carries state "
+            "around the block between passes, so a write of an earlier pass does not reach the "
+            "final residual unchanged.")
     norm = get_final_norm(module)
     if norm is None:
         raise ValueError(f"{analyzer}: no final norm found after the decoder layers")
@@ -99,8 +112,8 @@ def head_capture(model: "Model", position: int = -1, *, analyzer: str = "head ca
 
 @dataclass
 class MixerSession:
-    """``inputs[layer]`` — the output projection's whole input ``(seq, n_heads · head_dim)``;
-    ``final_residual`` — the final norm's input ``(seq, dim)``."""
+    """``inputs[step]`` — the output projection's whole input ``(seq, n_heads · head_dim)`` at
+    that layer execution; ``final_residual`` — the final norm's input ``(seq, dim)``."""
 
     inputs: "dict[int, Any]" = field(default_factory=dict)
     final_residual: Any = None
@@ -116,38 +129,46 @@ def mixer_hooks(
 ) -> Iterator[MixerSession]:
     """Read and/or overwrite every token mixer's per-head outputs, all positions.
 
-    ``replace[layer]`` — ``(seq, n_heads · head_dim)`` written over that layer's
-    output-projection input (heads concatenated, as the projection reads them),
-    so every head's write into the residual stream is set; the projection and
-    everything after it recompute. With *capture*, the inputs are recorded
-    (after any replacement) together with the final norm's input.
+    ``replace[step]`` — ``(seq, n_heads · head_dim)`` written over the
+    output-projection input of the mixer at that layer execution (heads
+    concatenated, as the projection reads them), so every head's write into the
+    residual stream is set; the projection and everything after it recompute.
+    With *capture*, the inputs are recorded (after any replacement) together
+    with the final norm's input. Steps are execution steps: a layer on a plain
+    stack, one per pass for a layer of a looped block.
     """
     from evalrx.models.backends.hf.discover import get_final_norm
 
     module = torch_module(model, analyzer)
     stack = decoder_stack(module)
     replace = dict(replace or {})
+    for step in replace:
+        if not 0 <= step < stack.n_steps:
+            raise ValueError(f"{analyzer}: step {step} outside [0, {stack.n_steps})")
     session = MixerSession()
     handles = []
+    clock = StepClock(stack.plan, stack.parent)
 
     def hook_for(layer: int):
         def hook(mod, args):
+            step = clock.tick(layer)
             x = args[0]
             if x.dim() != 3 or x.shape[0] != 1:
                 raise RuntimeError(f"{analyzer}: expected a (1, seq, width) projection input, "
                                    f"got {tuple(x.shape)}")
-            if layer in replace:
-                x = replace[layer].to(device=x.device, dtype=x.dtype).reshape(x.shape)
+            if step in replace:
+                x = replace[step].to(device=x.device, dtype=x.dtype).reshape(x.shape)
             if capture:
-                session.inputs[layer] = x[0].detach()
-            return (x, *args[1:]) if layer in replace else None
+                session.inputs[step] = x[0].detach()
+            return (x, *args[1:]) if step in replace else None
         return hook
 
+    replaced_layers = {stack.plan.layer_of(step) for step in replace}
     for layer, mixer in enumerate(stack.mixers):
         proj = out_proj(mixer) if mixer is not None else None
         if proj is None:
             raise ValueError(f"{analyzer}: layer {layer} has no token-mixer output projection")
-        if capture or layer in replace:
+        if capture or layer in replaced_layers:
             handles.append(proj.register_forward_pre_hook(hook_for(layer)))
     if capture:
         norm = get_final_norm(module)
@@ -159,7 +180,8 @@ def mixer_hooks(
 
         handles.append(norm.register_forward_pre_hook(grab_final))
     try:
-        yield session
+        with clock:
+            yield session
     finally:
         for handle in handles:
             handle.remove()
@@ -193,6 +215,12 @@ def readout_direction(norm: Any, unembed: Any, x_final: Any, positive: int, nega
     """
     scale, centre = frozen_norm_scale(norm, x_final)
     w_u = unembed.weight
-    direction = (w_u[positive].float() - w_u[negative].float()).to(scale.device)
+    pos_row, neg_row = w_u[positive].float(), w_u[negative].float()
+    token_scale = getattr(unembed, "logit_scale", None)
+    if token_scale is not None:  # a head that scales each token's logit (Dory's DoryLMHead)
+        factor = float(getattr(unembed, "logit_scale_factor", 1.0))
+        pos_row = pos_row * (float(token_scale[positive]) * factor)
+        neg_row = neg_row * (float(token_scale[negative]) * factor)
+    direction = (pos_row - neg_row).to(scale.device)
     v = scale * direction
     return v - v.mean() if centre else v

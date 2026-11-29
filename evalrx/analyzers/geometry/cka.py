@@ -45,6 +45,9 @@ class CKAAnalyzer(Analyzer):
     requires = frozenset({Capability.HIDDEN_STATES})
     single_case = True
     applies_to_modalities = frozenset({"text", "image"})
+    #: compares the trace's hidden states as the model produced them: the embedding, then one
+    #: per layer execution on a looped stack
+    execution_steps = True
 
     def _run(self, model: "Model", cases: "CaseBatch") -> Result:
         import torch
@@ -67,5 +70,6 @@ class CKAAnalyzer(Analyzer):
                 "mean_offdiagonal_cka": round(float(off.mean()), 4),
                 "adjacent_layer_cka": [round(float(mat[i, i + 1]), 4) for i in range(L - 1)],
                 "_caveat": "CKA validated on CLIP two-tower encoders; scope to a tower, not decoder MLLM cross-modal geometry.",
+                **({"execution": trace.extras["execution"]} if (trace.extras or {}).get("execution") else {}),
             },
         )

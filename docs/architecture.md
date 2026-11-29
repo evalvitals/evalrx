@@ -239,11 +239,16 @@ the count and the counts the checkpoint may run with (`dory1.0-4b`: 1 to 4;
   `batched_patch` and the attention tap take steps, and a looped spec's
   `Trace.extras["execution"]` lists them (`[layer, pass]` per step).
 - A white-box analyzer runs on a looped model only when it declares
-  `execution_steps = True`. One that still indexes the decoder by layer module
-  is refused there instead of reading the wrong executions. Moved so far:
-  `attention_knockout`, `attention_sensitivity`, `attention_temperature`,
-  `embed_lens`, `patchscope`, `gradcam`, `generic_attention`, `logit_lens`,
-  `layer_contrast`, `tuned_lens`.
+  `execution_steps = True`. One that does not is refused there instead of
+  reading the wrong executions. All but three declare it. `head_attribution`
+  stays closed (`looped_stack_reason`): it splits the answer margin into the
+  heads' writes, and on a looped model a write of an earlier pass does not reach
+  the final residual unchanged. `opera` and `vcd` are stubs with nothing to move.
+- `mixer_hooks` (the heads' outputs, read or overwritten) takes steps too, so
+  `path_patching` names a sender by its execution (`L7@2.H3`). `causal_trace`
+  does not look for the media hand-off inside a pass before the last: each later
+  pass starts again from the state before the loop, which stays corrupted, so a
+  restore there is partial by construction.
 - A capture reads what the layer reads. At the first layer of a pass that is not
   the previous step's output: Dory adds its input section's output back in, and
   Inkling 2 restarts each pass from the state before the block. An Inkling 2

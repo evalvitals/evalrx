@@ -82,6 +82,10 @@ class WeightEditContinuationAudit(Analyzer):
 
     name = "weight_edit_continuation_audit"
     requires = frozenset({Capability.LOGITS})
+    #: acts on parameters and reads the model's own logits, never a layer by its index. An
+    #: edited weight of a looped block is used once per pass; the steering control's shift is
+    #: the edit's mean effect per use
+    execution_steps = True
     question = ("Where along a generation does the edit act, and does a matched random "
                 "change act there too?")
     signal_docs = {
@@ -190,12 +194,17 @@ class WeightEditContinuationAudit(Analyzer):
         if steerable:
             act_sum: dict[str, Any] = {}
             current: dict[str, Any] = {}
+            # How often each edited layer runs in one forward: once, or once per pass when
+            # it sits in a looped block. The sums then hold that many inputs per position.
+            uses: dict[str, int] = {}
+            uses_per_forward: dict[str, int] = {}
 
             def make(key: str):
                 def hook(_m: Any, args: Any) -> None:
                     x = args[0].detach()[0].double()          # [tokens, d_in]
                     total = x[current["positions"]].sum(dim=0).cpu()
                     act_sum[key] = total if key not in act_sum else act_sum[key] + total
+                    uses[key] = uses.get(key, 0) + 1
                 return hook
 
             handles = [owners[key].register_forward_pre_hook(make(key)) for key, _ in resolved]
@@ -205,13 +214,16 @@ class WeightEditContinuationAudit(Analyzer):
                     # The input that produces the prediction of target i sits at i - 1.
                     current["positions"] = torch.tensor([i - 1 for i in item["targets"]],
                                                         device=device)
+                    before = dict(uses)
                     logits_of(item["ids"])
+                    uses_per_forward = {key: count - before.get(key, 0) for key, count in uses.items()}
                     n_scored += len(item["targets"])
             finally:
                 for handle in handles:
                     handle.remove()
             delta = self.edit.as_delta(module)
-            shifts = {t.name: torch.from_numpy(t.delta).double() @ (act_sum[t.name] / n_scored)
+            shifts = {t.name: torch.from_numpy(t.delta).double() @ (
+                          act_sum[t.name] / (n_scored * max(1, uses_per_forward.get(t.name, 1))))
                       for t in delta.tensors}
 
         # ---- Pass 2: per case, the clean run and every state ------------------------

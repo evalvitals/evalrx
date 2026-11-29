@@ -22,6 +22,7 @@ transformers = pytest.importorskip("transformers")
 
 from evalrx.analyzers._internals.access import decoder_stack  # noqa: E402
 from evalrx.analyzers._internals.attn_tap import attention_tap, check_fidelity, knockout  # noqa: E402
+from evalrx.analyzers._internals.heads import head_capture, mixer_hooks  # noqa: E402
 from evalrx.analyzers._internals.residual import batched_patch, residual_hooks, step_inputs  # noqa: E402
 from evalrx.analyzers._internals.sites import StepClock  # noqa: E402
 from evalrx.core.analyzer import Analyzer, looped_stack_gap  # noqa: E402
@@ -274,11 +275,14 @@ def test_the_gate_changes_nothing_on_a_plain_model():
 def test_selection_offers_a_looped_model_only_the_step_addressed_white_box_analyzers(dory):
     names = set(registry.analyzers.names_compatible_with(dory))
     assert {"patchscope", "embed_lens", "attention_knockout", "attention_sensitivity", "attention_temperature",
-            "gradcam", "generic_attention", "loop_contrast"} <= names
+            "gradcam", "generic_attention", "loop_contrast", "causal_trace", "attribution_patching",
+            "path_patching", "attention", "attention_rollout", "attention_sink", "relative_attention", "cka",
+            "linear_probe", "token_entropy", "weight_edit_audit"} <= names
     plain = set(registry.analyzers.names_compatible_with(TinyVLM("qwen2_5_vl")))
     held_back = {n for n in plain - names
                  if not getattr(registry.analyzers.get(n), "execution_steps", False)}
-    assert {"causal_trace", "attention_rollout", "path_patching"} <= held_back
+    # what stays closed: the head decomposition (its premise fails on a looped stack) and two stubs
+    assert held_back == {"head_attribution", "opera", "vcd"}
     assert "loop_contrast" not in plain
 
 
@@ -364,3 +368,227 @@ def test_the_unembedding_carries_a_per_token_logit_scale(dory):
         assert not torch.allclose(bare, out.logits[0].float(), atol=1e-2)
     finally:
         head.logit_scale.data.copy_(before)
+
+
+# -- the second batch: trace readers, media patching, head outputs, weight edits ---------------
+
+
+def _labelled(n: int = 8) -> CaseBatch:
+    return CaseBatch([FailureCase(id=f"c{i}", inputs=Inputs(prompt=f"what is shown here {i}", image=image(i)),
+                                  expected="x", label=Label.FAIL if i % 2 else Label.PASS) for i in range(n)])
+
+
+def test_the_trace_readers_count_executions(dory):
+    get = registry.analyzers.get
+    attention = get("attention")(layer=7).run(dory, _batch()).findings
+    assert attention["num_layers"] == 10 and attention["execution"]["passes"] == 3
+    assert all("media_mass_mid" in row for row in attention["per_case"])
+    rollout = get("attention_rollout")().run(dory, _batch(1)).findings
+    assert rollout["n_layers"] == 10 and "starts again" in rollout["_loop_note"]
+    sink = get("attention_sink")().run(dory, _batch()).findings
+    assert sink["n_layers"] == 10 and len(sink["per_layer_sink"]) == 10 and sink["execution"]["n_steps"] == 10
+    relative = get("relative_attention")(layer=0.5).run(dory, _batch()).findings
+    assert relative["n_layers"] == 10 and relative["layer_used"] == 4 and relative["execution"]["steps"][4] == [2, 2]
+    cka = get("cka")().run(dory, _batch(1)).findings
+    assert cka["n_layers"] == 11 and len(cka["adjacent_layer_cka"]) == 10      # the embedding, then 10 executions
+    probe = get("linear_probe")(epochs=5).run(dory, _labelled()).findings
+    assert probe["n_layers"] == 11 and len(probe["per_layer_accuracy"]) == 11 and probe["execution"]["passes"] == 3
+    entropy = get("token_entropy")().run(dory, _batch(1)).findings
+    assert entropy["seq_len"] > 0
+    with dory.at_loop_passes(1):
+        assert get("attention_sink")().run(dory, _batch()).findings["n_layers"] == 6
+
+
+def test_the_trace_readers_report_no_plan_on_a_plain_stack():
+    plain = TinyVLM("qwen2_5_vl")
+    sink = registry.analyzers.get("attention_sink")().run(plain, _batch()).findings
+    assert "execution" not in sink
+    assert "_loop_note" not in registry.analyzers.get("attention_rollout")().run(plain, _batch(1)).findings
+
+
+def test_causal_trace_restores_at_execution_steps(dory):
+    findings = registry.analyzers.get("causal_trace")(n_points=10, min_effect=0.0, target="prediction").run(
+        dory, _batch()).findings
+    assert findings["n_layers"] == 10 and findings["layers_probed"] == list(range(10))
+    # passes 1 and 2 of the block: a later pass starts again from the corrupted input section
+    assert findings["partial_restore_layers"] == [2, 3, 4, 5] and findings["execution"]["passes"] == 3
+    assert "starts again from the state before the loop" in findings["_caveat"]
+    traced = [row for row in findings["per_case"] if "ct_media_handoff_frac" in row]
+    assert traced and findings["n_traced"] == len(traced)
+    partial_depths = {round(step / 9, 4) for step in (2, 3, 4, 5)}
+    assert all(row["ct_media_handoff_frac"] not in partial_depths for row in traced)
+
+
+def test_a_media_restore_before_the_last_pass_is_partial_and_complete_from_it_on(dory):
+    """The reason the hand-off skips the earlier passes, measured: with the media corrupted,
+    writing the clean media states back at the last pass's first step gives the clean logits at
+    the media positions' readers only if nothing downstream re-adds the corrupted state."""
+    stack = decoder_stack(dory._loaded[0])
+    inputs = _batch(1)[0].inputs
+    trace = dory.forward(inputs, capture={Capability.LOGITS})
+    media = trace.token_type_map.image_pos
+    with residual_hooks(dory, capture={s: None for s in range(stack.n_steps)}) as clean:
+        base = dory.forward(inputs, capture={Capability.LOGITS}).logits[-1]
+    noise = torch.randn(len(media), clean.captured[0].shape[-1], generator=torch.Generator().manual_seed(0))
+    corrupt = {0: (media, clean.captured[0][media] + 3 * noise)}
+
+    def restored_at(step: int):
+        plan = dict(corrupt) if step else {}
+        plan[step] = (list(range(trace.seq_len)), clean.captured[step])   # every position: the whole state
+        with residual_hooks(dory, replace=plan):
+            return dory.forward(inputs, capture={Capability.LOGITS}).logits[-1]
+
+    first_of_last_pass, first_of_pass_one = 6, 2
+    assert torch.allclose(restored_at(first_of_last_pass), base, atol=1e-5)
+    assert not torch.allclose(restored_at(first_of_pass_one), base, atol=1e-3)
+
+
+def test_attribution_patching_estimates_and_checks_at_execution_steps(dory):
+    findings = registry.analyzers.get("attribution_patching")(min_effect=0.0, n_verify=2, target="prediction").run(
+        dory, _batch()).findings
+    assert findings["n_layers"] == 10 and findings["execution"]["n_steps"] == 10
+    assert findings["verify_layers"] and all(0 < layer < 9 for layer in findings["verify_layers"])
+    assert findings["n_traced"] >= 1
+
+
+def test_mixer_outputs_are_read_and_written_by_execution_step(dory):
+    stack = decoder_stack(dory._loaded[0])
+    with mixer_hooks(dory, capture=True) as clean:
+        base = _logits(dory)
+    assert sorted(clean.inputs) == list(range(10))
+    # layer 2 runs at steps 2, 4, 6 and writes something else each time
+    assert not torch.allclose(clean.inputs[2], clean.inputs[4]) and not torch.allclose(clean.inputs[4], clean.inputs[6])
+    with mixer_hooks(dory, replace=dict(clean.inputs)):
+        assert torch.allclose(_logits(dory), base, atol=1e-5)          # every step frozen at its own output
+    zero = torch.zeros_like(clean.inputs[4])
+    with mixer_hooks(dory, capture=True, replace={4: zero}) as edited:
+        moved = _logits(dory)
+    assert not torch.allclose(moved, base, atol=1e-4)
+    assert torch.equal(edited.inputs[4], zero) and torch.allclose(edited.inputs[2], clean.inputs[2])
+    assert not torch.allclose(edited.inputs[6], clean.inputs[6])        # the later pass saw the edit
+    with pytest.raises(ValueError, match="outside"):
+        with mixer_hooks(dory, replace={stack.n_steps: zero}):
+            pass
+
+
+def test_path_patching_names_a_sender_by_its_execution(dory):
+    findings = registry.analyzers.get("path_patching")(top_k=0, min_effect=0.0, target="prediction").run(
+        dory, _batch()).findings
+    assert findings["n_layers"] == 10 and len(findings["heads_per_layer"]) == 10
+    assert findings["execution"]["passes"] == 3 and findings["n_traced"] >= 1
+    labels = decoder_stack(dory._loaded[0]).plan.labels()
+    table = registry.analyzers.get("path_patching")(top_k=0, min_effect=0.0, target="prediction").run(
+        dory, _batch(1)).artifacts["head_tables"]["c0"]
+    assert len(table) == sum(findings["heads_per_layer"])
+    assert {row["head"].split(".")[0] for row in table} == set(labels)
+    assert any(row["head"].startswith("L2@2.") and row["layer"] == 4 for row in table)
+
+
+def test_path_patching_keeps_its_head_names_on_a_plain_stack():
+    plain = TinyVLM("qwen2_5_vl")
+    result = registry.analyzers.get("path_patching")(top_k=2, min_effect=0.0, target="prediction").run(
+        plain, _batch(1))
+    assert "execution" not in result.findings
+    assert all(row["head"] == f"L{row['layer']}.H{row['head_index']}" for row in result.artifacts["head_tables"]["c0"])
+
+
+def test_the_head_decomposition_stays_closed_on_a_looped_stack_and_says_why(dory):
+    analyzer = registry.analyzers.get("head_attribution")
+    assert "sum of those writes" in looped_stack_gap(analyzer, dory)
+    with pytest.raises(LoopedStackError, match="sum of those writes"):
+        analyzer().run(dory, _batch())
+    assert "sum of those writes" in gate(analyzer(), dory, _batch())
+    with pytest.raises(ValueError, match="carries state around the block"):
+        with head_capture(dory):
+            pass
+    assert looped_stack_gap(analyzer, TinyVLM("qwen2_5_vl")) is None
+    # the two unwritten analyzers stay closed too, and do not claim to index layers
+    assert all("stub" in looped_stack_gap(registry.analyzers.get(name), dory) for name in ("opera", "vcd"))
+
+
+def test_the_steering_control_of_a_weight_audit_shifts_by_the_mean_effect_per_use(dory, monkeypatch):
+    """An edited weight of the looped block is used once per pass. The constant shift that
+    stands in for the edit is added at every use, so it is the edit's mean effect per use."""
+    import numpy as np
+
+    import evalrx.wsp.direction as direction
+    from evalrx.analyzers.weights import WeightEditAudit
+    from evalrx.wsp import TensorEdit, WeightEdit
+
+    module = dory._loaded[0]
+    name = "model.layers.2.mlp.down_proj.weight"                         # layer 2 is in the looped block
+    weight = dict(module.named_parameters())[name]
+    delta = np.random.default_rng(0).normal(size=tuple(weight.shape)).astype("float32") * 1e-3
+    edit = WeightEdit([TensorEdit(name=name, delta=delta)])
+    cases = CaseBatch([FailureCase(id=f"t{i}", inputs=Inputs(prompt=f"plain text {i}"), expected="x",
+                                   label=Label.FAIL) for i in range(3)])
+
+    seen: list = []
+    owner = module.model.layers[2].mlp.down_proj
+    handle = owner.register_forward_pre_hook(lambda _m, args: seen.append(args[0].detach()[0, -1].double()))
+    try:
+        for case in cases:
+            dory.forward(case.inputs, capture={Capability.LOGITS})
+    finally:
+        handle.remove()
+    assert len(seen) == 9                                                # 3 cases, 3 passes each
+    expected = torch.from_numpy(delta).double() @ torch.stack(seen).mean(0)
+
+    captured: dict = {}
+    real = direction.output_shift
+
+    def spy(model, shifts):
+        captured.update(shifts)
+        return real(model, shifts)
+
+    monkeypatch.setattr(direction, "output_shift", spy)
+    findings = WeightEditAudit(edit=edit, controls=(), steering=True).run(dory, cases).findings
+    assert findings["n_cases_analyzed"] == 3
+    assert torch.allclose(captured[name], expected, atol=1e-9)
+
+
+def test_the_continuation_audit_steers_by_the_mean_effect_per_use_too(dory, monkeypatch):
+    import numpy as np
+
+    import evalrx.wsp.direction as direction
+    from evalrx.analyzers.weights import WeightEditContinuationAudit
+    from evalrx.wsp import TensorEdit, WeightEdit
+    from evalrx.wsp.continuation import encode_continuations
+
+    module = dory._loaded[0]
+    name = "model.layers.2.mlp.down_proj.weight"
+    weight = dict(module.named_parameters())[name]
+    delta = np.random.default_rng(0).normal(size=tuple(weight.shape)).astype("float32") * 1e-3
+    edit = WeightEdit([TensorEdit(name=name, delta=delta)])
+    cases = CaseBatch([FailureCase(id=f"t{i}", inputs=Inputs(prompt=f"ab {i}"), observed="abcabcabcabc xyz" * 2,
+                                   label=Label.FAIL) for i in range(2)])
+
+    sequences, _ = encode_continuations(dory, cases, groups="none", repeat_ngram=2, max_tokens=4096)
+    seen: list = []
+    current: dict = {}
+    owner = module.model.layers[2].mlp.down_proj
+    handle = owner.register_forward_pre_hook(
+        lambda _m, args: seen.append(args[0].detach()[0].double()[current["positions"]]))
+    try:
+        for sequence in sequences:
+            current["positions"] = torch.tensor([i - 1 for i in sequence.targets])
+            with torch.no_grad():
+                module(input_ids=torch.tensor([sequence.ids]))
+    finally:
+        handle.remove()
+    assert len(seen) == 3 * len(sequences)                               # once per pass
+    n_scored = sum(len(sequence.targets) for sequence in sequences)
+    expected = torch.from_numpy(delta).double() @ (torch.cat(seen).sum(0) / (n_scored * 3))
+
+    captured: dict = {}
+    real = direction.output_shift
+
+    def spy(model, shifts):
+        captured.update(shifts)
+        return real(model, shifts)
+
+    monkeypatch.setattr(direction, "output_shift", spy)
+    findings = WeightEditContinuationAudit(edit=edit, controls=(), steering=True, groups="none").run(
+        dory, cases).findings
+    assert findings["n_cases_analyzed"] == 2
+    assert torch.allclose(captured[name], expected, atol=1e-8)

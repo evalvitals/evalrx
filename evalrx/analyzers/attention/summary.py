@@ -151,6 +151,9 @@ class AttentionAnalyzer(Analyzer):
 
     name = "attention"
     requires = frozenset({Capability.ATTENTION})
+    #: reads the trace's attention maps as the model produced them: ``layer`` indexes layer
+    #: executions on a looped stack, and the middle half is the middle half of the executions
+    execution_steps = True
     signal_docs = {
         "last_query_entropy": ("Answer-token attention spread", "Normalized entropy of the final prompt position's attention at the summary layer (1 = spread evenly over all tokens, 0 = on one token)."),
         "last_query_top1_share": ("Answer-token peak attention", "Largest single share of the final prompt position's attention at the summary layer."),
@@ -172,9 +175,11 @@ class AttentionAnalyzer(Analyzer):
         # contributes one per_case row for the M2 stats layer.
         result: AttentionResult | None = None
         per_case: list[dict[str, Any]] = []
+        execution = None
         for case in cases.stratified_head(self.max_cases):
             trace = model.forward(case.inputs, capture={Capability.ATTENTION})
             attentions = trace.require(Capability.ATTENTION)
+            execution = (trace.extras or {}).get("execution")
             if result is None:
                 result = AttentionResult(
                     analyzer=self.name,
@@ -190,6 +195,8 @@ class AttentionAnalyzer(Analyzer):
         result.findings = self._summarise(result)
         result.findings["n_cases_analyzed"] = len(per_case)
         result.findings["per_case"] = per_case
+        if execution:
+            result.findings["execution"] = execution
         return result
 
     def _case_columns(self, trace: Any, attentions: "list[torch.Tensor]") -> dict[str, Any]:

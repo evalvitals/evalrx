@@ -39,16 +39,43 @@ layer, so nothing changes there.
   decoder by layer module cannot report numbers read from the wrong executions.
   `Analyzer.writes_residual` lets the triage gate say beforehand that a residual patch is
   not possible on a stack with side state.
-- Moved to execution steps (10 of the 26 white-box analyzers): `attention_knockout`,
-  `attention_sensitivity`, `attention_temperature` (bands are thirds of the executions),
-  `embed_lens`, `patchscope`, `gradcam` (the depth or patch site is a step),
-  `generic_attention` (relevance is propagated through the executions), `logit_lens`,
-  `layer_contrast`, `tuned_lens` (one hidden state per execution). Their findings carry
-  `execution` on a looped model, and `n_layers` there counts executions. The other
-  white-box analyzers are refused on a looped model for now: `causal_trace`,
-  `attribution_patching`, `path_patching`, `head_attribution`, the attention readers
-  (`attention`, `attention_rollout`, `attention_sink`, `relative_attention`, `opera`),
-  `cka`, `linear_probe`, `token_entropy`, `vcd` and the weight-edit audits.
+- Moved to execution steps (23 of the 26 white-box analyzers). Their findings carry
+  `execution` on a looped model, and `n_layers` there counts executions.
+  - Attention edits and readouts: `attention_knockout`, `attention_sensitivity`,
+    `attention_temperature` (bands are thirds of the executions), `embed_lens`,
+    `patchscope`, `gradcam` (the depth or patch site is a step), `generic_attention`
+    (relevance is propagated through the executions), `logit_lens`, `layer_contrast`,
+    `tuned_lens` (one hidden state per execution).
+  - Trace readers: `attention`, `attention_rollout`, `attention_sink`,
+    `relative_attention`, `cka`, `linear_probe`, `token_entropy`. They read the maps and
+    states in the order the forward returned them, so a layer index or a depth is one of
+    the executions. `attention_rollout` adds a note: the product follows the executions
+    and not the state a looped model carries around its block.
+  - Media patching: `causal_trace`, `attribution_patching`, `path_patching` (sites,
+    depths and senders are steps; all three declare `writes_residual`). `causal_trace`
+    does not look for the media hand-off inside a pass before the last
+    (`partial_restore_layers`): each later pass starts again from the state before the
+    loop, which stays corrupted, so a restore there is partial by construction. On the
+    toy Dory, restoring the whole clean state at the first step of the last pass gives
+    back the clean logits and at the first step of pass 1 it does not. `mixer_hooks`
+    reads and overwrites the heads' outputs by step, and `path_patching` names a sender
+    by its execution (`L7@2.H3`; `L7.H3` on a plain stack, as before).
+  - Weight edits: `weight_edit_structure`, `weight_edit_audit`,
+    `weight_edit_continuation_audit`. They act on parameters and read the model's own
+    logits. An edited weight of a looped block is used once per pass, and the steering
+    control's constant shift is now the edit's mean effect per use; the sum over the
+    passes was divided by the number of cases alone, which is the same number on a plain
+    stack.
+- Not moved (3): `head_attribution` stays closed on a looped model and says why
+  (`Analyzer.looped_stack_reason`). It splits the answer margin into the heads' writes,
+  which needs a residual stream that is the sum of those writes. Dory's layers interpolate
+  towards a normalised update on the unit sphere and the stream is normalised again before
+  each pass, and an Inkling 2 layer also reads block states, so a write of an earlier pass
+  does not reach the final residual unchanged. `head_capture` refuses a looped stack for
+  the same reason. `opera` and `vcd` are stubs that raise `NotImplementedError` on every
+  model; on a looped one they are closed with that as the reason.
+- `readout_direction` folds a head's per-token logit scale into the direction (Dory), like
+  `unembed_weight()` does for the lens readouts.
 - `HFLocalModel.unembed_weight()` folds a head's per-token logit scale into the weight
   (Dory's `DoryLMHead`), so a lens readout `W @ norm(h)` is the head's own output. With
   the bare weight the readout of the final state named another token than the model on
@@ -58,6 +85,21 @@ layer, so nothing changes there.
   the tap engages every execution and reproduces the logits exactly, and writing a step's
   own state back changes nothing. The Inkling 2 loop specs stay `UNVERIFIED`: their
   attention has per-token sinks, which the tap does not reproduce and refuses.
+
+- Fixed: the Inkling 2 loop specs divided the processor's image grid by
+  `vision_config.spatial_merge_size` (2), but that grid is already the grid of image
+  tokens (448 x 448 gives `[1, 12, 12]` and 144 placeholders). A trace's
+  `image_spatial_shape` was 6 x 6 and its `TokenTypeMap` placed 36 patches for 144 image
+  tokens. Neither fits 144 values, so the image maps of `relative_attention`, `gradcam`
+  and `generic_attention` came back as flat vectors and their spatial features were read
+  off a line instead of a grid. Readings that use only the image positions were not
+  affected. The specs now set no merge size.
+- Checked on the checkpoints (CPU, float32): on Dory at 2 loops a forward returns 56
+  attention maps whose rows sum to 1, and the trace readers run on them. On
+  TML-d24-varloop at 3 passes it returns 48 maps, token x token, whose mean row sum runs
+  from 0.33 to 0.92 because the per-token sinks take the rest; the readers run, the
+  three media patching analyzers are reported unsupported (block states), and
+  `head_attribution` is closed on both.
 
 Every analyzer's tool version includes `analyzers/_internals`, so ledger entries of
 white-box and black-box steps written before this change are measured again on read-back.

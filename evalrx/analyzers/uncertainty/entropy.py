@@ -51,6 +51,8 @@ class TokenEntropyAnalyzer(Analyzer):
     name = "token_entropy"
     requires = frozenset({Capability.LOGITS})
     single_case = True
+    #: reads the model's own next-token logits and no layer, so a looped stack changes nothing
+    execution_steps = True
 
     top_k: int
 

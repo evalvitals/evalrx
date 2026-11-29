@@ -24,6 +24,9 @@ class OPERAAnalyzer(Analyzer):
     # An omni model DECLARES image even on an audio benchmark, so the registry
     # match alone still offers this on a batch with no images in it.
     requires_modalities = frozenset({"image"})
+    # A stub has no layer indexing to move to execution steps; it stays closed on a looped
+    # model until it is written, and says that instead of the generic reason.
+    looped_stack_reason = "this analysis is a stub (not implemented on any model yet)"
 
     def _run(self, model, cases):
         raise NotImplementedError("Stage 2: attention over-trust diagnosis (needs decode-loop control).")

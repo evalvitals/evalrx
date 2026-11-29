@@ -18,6 +18,15 @@ value heads are attributed alongside the softmax heads (``layer_kinds`` and
 ``heads_per_layer`` say which is which; rows of the maps are zero-padded to the
 widest layer).
 
+Not on a looped stack (Dory, Inkling 2 loop). The decomposition needs the final
+residual to be the sum of the writes. Dory's layers interpolate towards a
+normalised update on the unit sphere instead of adding it, and it re-normalises
+the stream and adds the input section's output back in before each pass;
+Inkling 2's layers also read block states. A head's write of an earlier pass
+does not reach the final residual unchanged, so the analyzer is refused there
+(``looped_stack_reason``); ``attention_knockout`` and ``patchscope`` measure
+effects on those models without that premise.
+
 The per-head mean attribution over the batch, and its FAIL−PASS difference,
 are artifacts (``(layers, heads)`` maps), so a head that writes the wrong
 answer on failures stands out as a hot cell.
@@ -62,6 +71,11 @@ class HeadAttributionAnalyzer(Analyzer):
     )
     requires = frozenset({Capability.HIDDEN_STATES, Capability.LOGITS})
     applies_to_modalities = frozenset({"text", "image"})
+    looped_stack_reason = (
+        "direct logit attribution splits the answer margin into the heads' writes, which needs a "
+        "residual stream that is the sum of those writes; a model that loops over a block of its "
+        "layers carries state around the block between passes, so a write of an earlier pass "
+        "does not reach the final residual unchanged")
     signal_docs = {
         "dla_margin": ("Answer margin", "Logit margin of the target answer token being decomposed."),
         "dla_heads_total": ("Margin written by heads", "Sum of all attention heads' direct contributions to the answer margin (logits)."),

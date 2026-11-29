@@ -93,11 +93,11 @@ def test_a_looped_spec_offers_the_pass_count_and_the_capture(key, settable):
     assert WHITEBOX <= model.capabilities
     assert {Capability.GENERATE, Capability.LOGPROBS} <= model.capabilities
     assert model.loop_choices() == get_spec(key).loop.choices
-    # a white-box analyzer that indexes the decoder by layer module is refused all the same
-    by_layer = registry.analyzers.get("causal_trace")
-    assert not by_layer.execution_steps and looped_stack_gap(by_layer, model)
+    # a white-box analyzer that does not address execution steps is refused all the same
+    closed = registry.analyzers.get("head_attribution")
+    assert not closed.execution_steps and "sum of those writes" in looped_stack_gap(closed, model)
     assert looped_stack_gap(registry.analyzers.get("patchscope"), model) is None
-    assert "causal_trace" not in registry.analyzers.names_compatible_with(model)
+    assert "head_attribution" not in registry.analyzers.names_compatible_with(model)
 
 
 def test_a_spec_without_a_loop_block_is_unchanged():
@@ -421,3 +421,26 @@ def test_on_the_real_dory_class_the_count_decides_how_many_times_the_block_runs(
         assert executions() == 12
         assert not torch.allclose(one, hf(input_ids=ids).logits)
     assert executions() == 10
+
+
+@pytest.mark.parametrize("key", ["tml-d24-varloop", "inkling-2-mini"])
+def test_the_inkling_image_grid_is_already_in_tokens(key):
+    """The Inkling 2 processor reports the grid of image tokens, while the vision config still
+    carries spatial_merge_size = 2. Dividing by it gave 6 x 6 maps over 144 image tokens."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from evalrx.core.tokentype import build_token_type_map
+    from evalrx.models.backends.hf._util import _populate_vision_extras
+
+    vision = get_spec(key).vision
+    config = SimpleNamespace(image_token_id=7, vision_config=SimpleNamespace(spatial_merge_size=2))
+    ids = torch.tensor([1, 2] + [7] * 144 + [3])
+    enc = {"image_grid_thw": torch.tensor([[1, 12, 12]])}
+    extras: dict = {}
+    _populate_vision_extras(extras, ids, enc, config, vision)
+    assert extras["image_spatial_shape"] == (12, 12) and int(extras["image_token_mask"].sum()) == 144
+    ttm = build_token_type_map(ids, enc, config, vision)
+    assert ttm.grids == [(1, 12, 12)] and len(ttm.patches) == len(ttm.image_pos) == 144
+    assert ttm.patches[-1] == (0, 0, 11, 11)

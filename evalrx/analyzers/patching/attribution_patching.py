@@ -8,8 +8,9 @@ patching estimates the effect of patching each SINGLE token ``t`` at each layer
     effect(l, t) ≈ (h_clean[l, t] − h_corrupt[l, t]) · ḡ[l, t]
 
 where ``h[l, t]`` is the residual stream ENTERING decoder layer ``l`` (the site
-``causal_trace`` patches, under the same corruptions and noise draws) and ``ḡ``
-is ``∂margin / ∂h[l, t]``:
+``causal_trace`` patches, under the same corruptions and noise draws; an
+execution step, so on a looped stack a layer of the block is one site per pass)
+and ``ḡ`` is ``∂margin / ∂h[l, t]``:
 
 * ``ig_steps = 1`` — taken at one end: the CORRUPTED run for
   ``direction="denoise"`` (Nanda: the estimate of restoring the clean token
@@ -176,6 +177,10 @@ class AttributionPatchingAnalyzer(Analyzer):
     requires = frozenset({Capability.GRADIENTS, Capability.HIDDEN_STATES, Capability.LOGITS})
     applies_to_modalities = frozenset({"image", "video", "audio"})
     requires_modalities = frozenset({"image", "video", "audio"})
+    #: sites and depths are execution steps (a layer on a plain stack)
+    execution_steps = True
+    #: the corruption and the exact checks overwrite the residual stream
+    writes_residual = True
     signal_docs = {
         "ap_margin_clean": ("Clean answer margin", "Logit margin of the target answer token with the media intact."),
         "ap_media_effect": ("Margin lost to corrupt media", "How much the answer margin falls when the media tokens are corrupted; near zero = the answer did not depend on the media."),
@@ -244,7 +249,7 @@ class AttributionPatchingAnalyzer(Analyzer):
         module = torch_module(model, self.name)
         stack = decoder_stack(module)
         mergers = deepstack_mergers(module)
-        n_layers = stack.n_layers
+        n_layers = stack.n_steps                 # sites and depths count layer executions
         layers = list(range(n_layers))
         depth = [layer / max(1, n_layers - 1) for layer in layers]
         mid = [layer for layer in layers if n_layers / 3 <= layer < 2 * n_layers / 3] or layers
@@ -466,6 +471,7 @@ class AttributionPatchingAnalyzer(Analyzer):
             "ig_steps": self.ig_steps,
             "direction": self.direction,
             "deepstack_layers": len(mergers),
+            **({"execution": stack.plan.describe()} if stack.plan.looped else {}),
             "target": self.target,
             "mean_media_effect": round(sum(r["ap_media_effect"] for r in per_case) / n, 4),
             "frac_traceable": round(len(curves) / n, 4),

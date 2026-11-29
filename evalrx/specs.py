@@ -722,8 +722,8 @@ _LOOPED_CAVEATS = (
     "EXECUTION, not per layer module, and a hook on a looped layer fires once per pass. "
     "The white-box access addresses execution steps (analyzers/_internals/sites.py; a "
     "trace's extras['execution'] lists them). A white-box analyzer runs on a looped spec "
-    "only when it declares execution_steps; one that still indexes the decoder by layer "
-    "module is refused there",
+    "only when it declares execution_steps; head_attribution does not (a head's write of "
+    "an earlier pass does not reach the final residual unchanged) and is refused there",
     "the pass count: --loop-passes / RuntimeConfig.arch['loop_passes'] sets it for a run, "
     "Model.at_loop_passes(n) for a block of calls; the benchmark records it in the run's "
     "model identity. Unset = the checkpoint's own",
@@ -784,8 +784,10 @@ for _key, _repo, _choices, _note in (
         module_paths=ModulePaths(decoder_layers="model.language_model.layers",
                                  vision_tower="model.vision_tower",
                                  router="mlp.gate", experts="mlp.experts"),
-        vision=VisionSpec(image_token_id_attr="image_token_id",
-                          merge_size_attr="vision_config.spatial_merge_size",
+        # The processor's image_grid_thw is already the grid of image TOKENS (448 x 448 ->
+        # [1, 12, 12], 144 placeholders), so there is no merge size to divide it by: with
+        # vision_config.spatial_merge_size (2) the maps came out 6 x 6 over 144 tokens
+        vision=VisionSpec(image_token_id_attr="image_token_id", merge_size_attr=None,
                           grid_source="grid_thw"),
         loop=LoopSpec(
             passes_attr="text_config.loop_num_passes", choices=_choices, trained=_choices,
@@ -820,7 +822,11 @@ for _key, _repo, _choices, _note in (
             "attention adds a relative position bias and per-token sinks and has no SDPA "
             "dispatch (eager only: use --attn-impl auto or eager). The attention tap does not "
             "reproduce sinks and refuses, so attn_semantics stays UNVERIFIED and attention "
-            "edits are refused; a captured row sums to less than one (the sink takes the rest)",
+            "edits are refused. A captured map is token x token and its rows sum to less than "
+            "one, because the sink takes the rest: on one image prompt of TML-d24-varloop-research "
+            "(177 tokens, 3 passes, float32) the mean row sum of the 48 executions ran from 0.33 "
+            "to 0.92. The attention readers therefore report shares of a row that include the "
+            "sink's part, and attention_rollout renormalises each row over the tokens",
             "a layer reads more than the hidden state it is called with: every layer attends "
             "over the block states (earlier block-boundary states), and from the second pass "
             "on a looped layer also gets messages from the previous pass. Residual captures "
