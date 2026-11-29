@@ -240,8 +240,17 @@ the count and the counts the checkpoint may run with (`dory1.0-4b`: 1 to 4;
 
 `ModelSpec.answer_prefix` is text appended to the rendered generation prompt, for
 a chat template that has no switch to turn thinking off. The Inkling 2 loop specs
-use it to open the answer message, so the first generated token is the first
-answer token; `answer_stop` names the tokens that close it.
+use it to open a text message, so the model does not start with a thinking
+message. `answer_stop` names tokens that end the generation where that message
+closes; no registered spec sets it.
+
+`ModelSpec.turn` (`TurnSpec`) describes a model that writes several messages per
+turn, each closed by one token. With it `hf_local` generates to the end of the
+turn and `generate` returns the content of the last answer message, not the
+thinking messages or earlier answer messages before it. On a multi-step question
+the Inkling 2 loop model reasons inside the opened message and then writes a
+second text message with the answer alone, so the last message is the one a
+scorer should read. `logprobs` stops at the end of the first message.
 
 ### `FailureCase`
 

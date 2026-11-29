@@ -65,11 +65,12 @@ def test_eager_attention_on_a_looped_spec_is_a_code_path_not_a_capture_request()
     assert Capability.ATTENTION in plain.capabilities
 
 
-def test_enable_thinking_drops_the_answer_prefix_and_its_stop():
+def test_enable_thinking_drops_the_answer_prefix_and_keeps_the_turn():
     _model, _gen, direct = _load(model="tml-d24-varloop")
-    assert direct.answer_prefix == "<|message_model|><|content_text|>" and direct.answer_stop == ("<|end_message|>",)
+    assert direct.answer_prefix == "<|message_model|><|content_text|>" and direct.turn is not None
     _model, _gen, thinking = _load("--enable-thinking", model="tml-d24-varloop")
     assert thinking.answer_prefix == "" and thinking.answer_stop == ()
+    assert thinking.turn == direct.turn          # the answer is the last text message either way
     assert thinking.key == direct.key and thinking.loop == direct.loop
 
 

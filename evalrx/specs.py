@@ -22,6 +22,7 @@ from evalrx.core.spec import (
     LoopSpec,
     ModelSpec,
     ModulePaths,
+    TurnSpec,
     VisionSpec,
 )
 
@@ -767,9 +768,12 @@ for _key, _repo, _choices, _note in (
         min_transformers="5.24.0", is_moe=True, is_reasoning=True,
         # "none" is the template's lowest effort and the model still writes a thinking
         # message under it (40 to 70 tokens on one-line questions), so the prompt opens
-        # the answer message itself; see the caveat
+        # the answer message itself. The turn runs to its end and the answer is its last
+        # text message; see the caveats
         chat_template_kwargs={"reasoning_effort": "none"},
-        answer_prefix="<|message_model|><|content_text|>", answer_stop=("<|end_message|>",),
+        answer_prefix="<|message_model|><|content_text|>",
+        turn=TurnSpec(message_open="<|message_model|>", answer_open="<|content_text|>",
+                      message_end="<|end_message|>"),
         attn_semantics=AttnSemantics.UNVERIFIED,
         module_paths=ModulePaths(decoder_layers="model.language_model.layers",
                                  vision_tower="model.vision_tower",
@@ -789,18 +793,20 @@ for _key, _repo, _choices, _note in (
             "direct answers by prefill: the generation prompt ends at the user's "
             "<|end_message|> and the model itself opens its message and picks thinking or "
             "text. This spec appends <|message_model|><|content_text|> (answer_prefix), so the "
-            "first generated token is the first answer token, and stops on <|end_message|> "
-            "(answer_stop)",
-            "what that direct answer is: on one-step questions (yes/no, a letter, one number) "
-            "the message is the answer, 1 or 2 tokens. On multi-step questions the model "
-            "reasons inside the message (17 to 190 tokens on nine word problems at 3 passes) "
-            "and often ends it without stating the answer; left to go on it writes a further "
-            "text message with the answer alone, sometimes after a thinking message, and that "
-            "answer can differ from the first message's (one of twelve prompts: '3', then "
-            "'30'). The stop cuts the turn there, so this spec measures the answer the model "
-            "commits to at once, not what its whole turn reaches. Clearing the prefix and the "
-            "stop (--enable-thinking) returns the turn's messages joined as one text: nothing "
-            "here takes the last message apart from the thinking before it",
+            "first generated token is the first token of a text message",
+            "the answer is the turn's last text message (turn): a turn is one or more "
+            "messages, each closed by <|end_message|>, and hf_local generates to the turn's "
+            "end and returns the content of the last <|content_text|> message. On one-step "
+            "questions (yes/no, a letter, one number) the opened message is the answer, 1 or "
+            "2 tokens, and the turn usually ends there. On multi-step questions the model "
+            "reasons inside the opened message (17 to 190 tokens on nine word problems at 3 "
+            "passes) and then writes a further text message with the answer alone, sometimes "
+            "after a thinking message; that answer can differ from the first message's (one "
+            "of twelve prompts: '3', then '30'). A turn cut by the output cap gives the last "
+            "text message written so far, and '' when it holds none. logprobs reads the "
+            "opened message only. chat() does not take the turn apart",
+            "--enable-thinking drops the prefix: the model opens with a thinking message "
+            "and the answer is still the last text message",
             "MoE in every layer (128 experts, top 8; router mlp.gate, experts one fused "
             "parameter); the forward can return router_logits, one per layer execution",
             "NVFP4 + MXFP8 checkpoint (~20 GB, quant_method modelopt): transformers "

@@ -9,6 +9,7 @@ number of passes from its config at every forward. What is pinned here:
   calls and restores it, also when the block raises;
 * a spec's ``answer_prefix`` ends every rendered prompt on both encode paths, and
   its ``answer_stop`` tokens end the generation;
+* a spec with a ``turn`` answers with the last answer message of the generated turn;
 * the capture capabilities are withheld on a looped spec (a forward returns one
   hidden state per layer EXECUTION, which the analyzers do not address yet).
 
@@ -26,8 +27,9 @@ transformers = pytest.importorskip("transformers")
 
 from evalrx.core.capability import Capability, CapabilityError  # noqa: E402
 from evalrx.core.case import Inputs  # noqa: E402
-from evalrx.core.spec import AttnSemantics, LoopSpec, ModelSpec, VisionSpec  # noqa: E402
+from evalrx.core.spec import AttnSemantics, LoopSpec, ModelSpec, TurnSpec, VisionSpec  # noqa: E402
 from evalrx.models.backends.base import RuntimeConfig  # noqa: E402
+from evalrx.models.backends.hf._util import last_answer_message  # noqa: E402
 from evalrx.models.backends.hf.model import BATCHED_MULTIMODAL_FAMILIES, HFLocalModel  # noqa: E402
 from evalrx.models.compose import compose  # noqa: E402
 from evalrx.specs import get_spec  # noqa: E402
@@ -66,10 +68,13 @@ def test_the_two_inkling_loop_checkpoints_share_a_spec_shape_and_differ_in_their
         assert spec.module_paths.decoder_layers == "model.language_model.layers"
         assert (spec.module_paths.router, spec.module_paths.experts) == ("mlp.gate", "mlp.experts")
         assert spec.vision.image_token_id_attr == "image_token_id" and spec.vision.grid_source == "grid_thw"
-        # direct answers: the prompt opens the answer message, the message's end closes it
+        # direct answers: the prompt opens a text message; the turn runs to its end and the
+        # answer is its last text message
         assert spec.chat_template_kwargs == {"reasoning_effort": "none"}
-        assert spec.answer_prefix == "<|message_model|><|content_text|>"
-        assert spec.answer_stop == ("<|end_message|>",)
+        assert spec.answer_prefix == "<|message_model|><|content_text|>" and spec.answer_stop == ()
+        assert spec.turn == TurnSpec(message_open="<|message_model|>", answer_open="<|content_text|>",
+                                     message_end="<|end_message|>")
+        assert spec.answer_prefix == spec.turn.message_open + spec.turn.answer_open
         assert spec.attn_semantics is AttnSemantics.UNVERIFIED
         # padded batches were checked against single inputs on the varloop checkpoint
         assert spec.model_type in BATCHED_MULTIMODAL_FAMILIES
@@ -93,6 +98,7 @@ def test_a_spec_without_a_loop_block_is_unchanged():
     assert WHITEBOX <= model.capabilities and Capability.LOOP_PASSES not in model.capabilities
     assert model.loop_choices() == () and get_spec("qwen3.5-2b").loop is None
     assert get_spec("qwen3.5-2b").answer_prefix == "" and get_spec("qwen3.5-2b").answer_stop == ()
+    assert get_spec("qwen3.5-2b").turn is None and get_spec("dory1.0-4b").turn is None
 
 
 def test_arch_settings_are_checked_before_any_weight_is_read():
@@ -254,6 +260,113 @@ def test_the_multimodal_path_appends_the_prefix_after_the_processor_template():
     model = HFLocalModel.from_loaded(_MMModel(), proc, spec=spec, runtime=RuntimeConfig(device="cpu"))
     model.generate(Inputs(prompt="What is it?"), max_new_tokens=1)
     assert proc.last_inputs["text"] == ["<bos>[user]What is it?[/user][assistant]<model><text>"]
+
+
+# -- the last answer message of a turn ------------------------------------------------------
+
+MODEL, THINK, TEXT, END, EOS, PAD = 92, 91, 90, 41, 7, 0
+
+
+def _last(ids, opened):
+    return last_answer_message(ids, MODEL, TEXT, END, opened=opened)
+
+
+def test_the_opened_message_is_the_answer_when_the_turn_ends_with_it():
+    assert _last([5, END, EOS], True) == [5]
+    assert _last([5, 6, END, EOS, PAD, PAD], True) == [5, 6]            # a padded row of a batch
+
+
+def test_a_later_text_message_is_the_answer_and_thinking_between_is_left_out():
+    assert _last([5, 6, END, MODEL, TEXT, 8, END, EOS], True) == [8]    # reasoning, then the answer alone
+    assert _last([3, END, MODEL, THINK, 9, 9, END, MODEL, TEXT, 30, END, EOS], True) == [30]
+    # without the prefix the turn opens with thinking
+    assert _last([MODEL, THINK, 9, END, MODEL, TEXT, 5, END, EOS], False) == [5]
+
+
+def test_a_turn_cut_by_the_output_cap_gives_the_last_text_written_so_far():
+    assert _last([3, END, MODEL, THINK, 9], True) == [3]                # cut inside later thinking
+    assert _last([3, END, MODEL, TEXT], True) == [3]                    # cut as the next answer opens
+    assert _last([3, END, MODEL, TEXT, 4], True) == [4]                 # cut inside the next answer
+    assert _last([5, 6], True) == [5, 6]                                # cut inside the opened message
+    assert _last([MODEL, THINK, 9], False) == []                        # cut inside the first thinking
+    assert _last([MODEL, THINK, 9, END], False) == []                   # no text message at all
+    assert _last([], True) == []
+
+
+def test_a_turn_without_message_tokens_is_returned_whole():
+    assert _last([5, 6, EOS], False) == [5, 6, EOS]
+
+
+class _TurnTok(_LoopTok):
+    """The prefix "<model><text>" is two tokens, and the message tokens decode to nothing."""
+
+    vocab = {"<end>": END, "<text>": TEXT, "<model>": MODEL}
+
+    def __call__(self, text, return_tensors="pt", add_special_tokens=True):
+        opened = text.endswith("<model><text>")
+        enc = super().__call__(text[:-len("<model><text>")] if opened else text, return_tensors, add_special_tokens)
+        if opened:
+            ids = torch.cat([enc["input_ids"], torch.tensor([[MODEL, TEXT]])], dim=1)
+            enc = {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+        return enc
+
+    def decode(self, ids, skip_special_tokens=False):
+        special = {MODEL, THINK, TEXT, END, EOS, PAD} if skip_special_tokens else set()
+        return super().decode([i for i in ids if int(i) not in special])
+
+
+class _TurnModel(_LoopModel):
+    """Writes a scripted turn after the prompt."""
+
+    def __init__(self, turn):
+        super().__init__(SimpleNamespace(n_recurrent_loops=2))
+        self.turn, self.kwargs = turn, {}
+
+    def generate(self, input_ids=None, attention_mask=None, max_new_tokens=64, **kwargs):
+        self.kwargs = kwargs
+        turn = self.turn[:max_new_tokens]
+        stops = kwargs.get("eos_token_id") or []
+        cut = next((i + 1 for i, t in enumerate(turn) if t in stops), len(turn))
+        seq = torch.cat([input_ids, torch.tensor([turn[:cut]])], dim=1)
+        if kwargs.get("return_dict_in_generate"):
+            return SimpleNamespace(sequences=seq, scores=[torch.zeros(1, 100) for _ in range(cut)])
+        return seq
+
+
+def _turn_model(turn, prefix="<model><text>", **spec_kw):
+    hf = _TurnModel(turn)
+    spec = _loop_spec(answer_prefix=prefix, **spec_kw,
+                      turn=TurnSpec(message_open="<model>", answer_open="<text>", message_end="<end>"))
+    return HFLocalModel.from_loaded(hf, _TurnTok(), spec=spec,
+                                    runtime=RuntimeConfig(device="cpu", apply_chat_template=True)), hf
+
+
+def test_generate_returns_the_last_text_message_of_the_turn():
+    # the opened message holds reasoning ("34"), a thinking message follows, then the answer ("6")
+    model, hf = _turn_model([5, 6, END, MODEL, THINK, 9, END, MODEL, TEXT, 8, END, EOS])
+    assert model.generate("Solve it.") == "6"
+    assert "eos_token_id" not in hf.kwargs                  # the turn runs to the checkpoint's own end
+    assert hf.generation_config.eos_token_id == 7
+    # a one-step answer: the opened message is the turn
+    model, _ = _turn_model([5, END, EOS])
+    assert model.generate("Solve it.") == "3"
+    # without the prefix the model opens with thinking; the answer is still the last text message
+    model, _ = _turn_model([MODEL, THINK, 9, END, MODEL, TEXT, 8, END, EOS], prefix="")
+    assert model.generate("Solve it.") == "6"
+
+
+def test_logprobs_reads_the_opened_message_only():
+    model, hf = _turn_model([5, 6, END, MODEL, TEXT, 8, END, EOS])
+    tokens = model.logprobs("Solve it.", max_new_tokens=16)
+    assert hf.kwargs["eos_token_id"] == [7, END]
+    assert len(tokens) == 3                                  # "3", "4" and the token that closes the message
+
+
+def test_a_turn_token_outside_the_vocabulary_is_an_error_at_load():
+    with pytest.raises(ValueError, match=r"spec.turn tokens \['<nope>'\]"):
+        HFLocalModel.from_loaded(_TurnModel([]), _TurnTok(), runtime=RuntimeConfig(device="cpu"),
+                                 spec=_loop_spec(turn=TurnSpec(message_open="<model>", answer_open="<nope>",
+                                                               message_end="<end>")))
 
 
 # -- the real class at toy size -----------------------------------------------------------

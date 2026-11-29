@@ -125,6 +125,17 @@ class JaxSpec:
 
 
 @dataclass(frozen=True)
+class TurnSpec:
+    """A model that writes several messages per turn, each closed by one token (Inkling 2:
+    thinking messages and text messages). ``hf_local`` then returns the content of the
+    turn's last answer message instead of the whole turn as one text."""
+
+    message_open: str   # the token that opens every message
+    answer_open: str    # the token after which an answer message's content starts
+    message_end: str    # the token that closes every message
+
+
+@dataclass(frozen=True)
 class LoopSpec:
     """A weight-tied ("looped") decoder: one block of layers runs several times per token.
 
@@ -191,6 +202,8 @@ class ModelSpec:
     #: Token strings that close the answer ``answer_prefix`` opens: generation stops on
     #: them as well as on the checkpoint's own end tokens. Read only with a prefix.
     answer_stop: tuple[str, ...] = ()
+    #: Not None -> the model writes several messages per turn; see :class:`TurnSpec`.
+    turn: Optional["TurnSpec"] = None
     #: Reserved, not read yet: import string ``"pkg.module:factory"`` of a decoder-stack
     #: adapter for an architecture the generic white-box access cannot lay out (several
     #: residual copies per position, layers that are not one module each), in the manner

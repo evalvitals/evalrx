@@ -55,23 +55,32 @@ matrix of the released benchmark is unchanged. What comes with them:
   other pass count, the run's own count again as the baseline, and scores each answer.
   Its output has `prompt_contrast`'s shape (`by_strategy`), so the paired tests read it
   unchanged; per case it reports `pass_sensitivity`.
-- Triage: `rules.LOOP_LAYERS` holds a layer `Sp` for route S ("does a stable error
-  survive when the looped block makes fewer or more passes"), placed after `Sb` by
-  `rules.with_loop_layers()`. The benchmark runner adds it only for a model with
-  `LOOP_PASSES`. It is not in `LAYERS`: a layer no tool can answer still counts as a
-  coverage unit, so adding it for every model would change the value of every candidate
-  on the models that cannot run it. Its carded readings compare FAIL cases with their
+- Triage: `rules.LOOP_LAYERS` holds two layers that run `loop_contrast` under one key,
+  so the routes share its observations: `Up` for route U ("does an answer that moves
+  under re-sampling or rewording also move when the looped block makes fewer or more
+  passes") and `Sp` for route S ("does a stable error survive when the looped block
+  makes fewer or more passes"). `rules.with_loop_layers()` places each after the last
+  black-box layer of its route (`U2`, `Sb`). The benchmark runner adds them only for a
+  model with `LOOP_PASSES`. They are not in `LAYERS`: a layer no tool can answer still
+  counts as a coverage unit, so adding one for every model would change the value of
+  every candidate on the models that cannot run it. The carded readings compare FAIL cases with their
   PASS controls: `pass_flip_rate`, `pass_flip_fewer` and `pass_flip_more`, the share of
   the other counts (all, those below the run's, those above it) at which the answer
   differs from the answer at the run's own count.
-- `ModelSpec.answer_prefix` / `answer_stop`: text appended to the rendered generation
-  prompt and the tokens that close the answer. The Inkling 2 loop template has no switch
-  that turns thinking off (at `reasoning_effort="none"` the model still writes a thinking
-  message of 40 to 70 tokens on one-line questions), so those specs open the answer
-  message in the prompt. `--enable-thinking` clears both. What the prefix measures: on a
-  one-step question the message is the answer (1 or 2 tokens); on a multi-step question
-  the model reasons inside the message and, left to go on, writes the answer in a later
-  message, which the stop cuts off. The spec's caveats give the counts.
+- `ModelSpec.answer_prefix`: text appended to the rendered generation prompt. The
+  Inkling 2 loop template has no switch that turns thinking off (at
+  `reasoning_effort="none"` the model still writes a thinking message of 40 to 70 tokens
+  on one-line questions), so those specs open a text message in the prompt.
+  `--enable-thinking` clears the prefix. `ModelSpec.answer_stop` names tokens that end
+  the generation where that message closes; no registered spec sets it.
+- `ModelSpec.turn` (`TurnSpec`: the tokens that open a message, open an answer message's
+  content, and close a message): `hf_local` generates to the end of the turn and
+  `generate` returns the content of the last answer message. On a one-step question the
+  opened message is the answer (1 or 2 tokens) and the turn usually ends there. On a
+  multi-step question the Inkling 2 loop model reasons inside the opened message and
+  then writes a second text message with the answer alone, sometimes after a thinking
+  message. A turn cut by the output cap gives the last text message written so far, and
+  an empty answer when it holds none. `logprobs` stops at the end of the first message.
 - `inkling2_loop` joins `BATCHED_MULTIMODAL_FAMILIES`: on TML-d24-varloop-research in
   float32, greedy, at 1, 3 and 5 passes, padded batches gave the same text as single
   inputs on every input (12 text prompts, 4 images of one size, 4 of different sizes),

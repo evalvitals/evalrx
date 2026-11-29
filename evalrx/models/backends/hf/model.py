@@ -38,6 +38,7 @@ from evalrx.models.backends.hf._util import (  # noqa: F401
     _populate_vision_extras,
     _read_nested_attr,
     collate_encodings,
+    last_answer_message,
     media_encoders_without_grad,
 )
 from evalrx.models.backends.hf.decoding import ContrastiveDecodingMixin
@@ -158,7 +159,8 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
         Applied to the top-level model AND an embedded ``language_model`` (the
         Omni wrapper generates through it). No-op for every other family.
 
-        A spec with an ``answer_prefix`` also stops on its ``answer_stop`` tokens.
+        A spec with an ``answer_prefix`` also stops on its ``answer_stop`` tokens,
+        and the two tokens of a spec's ``turn`` are looked up here.
         """
         if self.spec.family in self._GENERATE_SHIM_FAMILIES:
             import types
@@ -182,7 +184,30 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
             if unknown:
                 raise ValueError(f"{self.spec.key}: spec.answer_stop tokens {unknown} are not in the vocabulary")
             self._also_stop_on(model, [int(i) for i in ids], "the answer's closing token")
+        self._turn_ids = None
+        if self.spec.turn is not None:
+            tok = getattr(processor, "tokenizer", processor)
+            names = (self.spec.turn.message_open, self.spec.turn.answer_open, self.spec.turn.message_end)
+            ids = [tok.convert_tokens_to_ids(t) for t in names]
+            unknown = [t for t, i in zip(names, ids) if i is None or i == getattr(tok, "unk_token_id", None)]
+            if unknown:
+                raise ValueError(f"{self.spec.key}: spec.turn tokens {unknown} are not in the vocabulary")
+            self._turn_ids = (int(ids[0]), int(ids[1]), int(ids[2]))
         self._suppress_talker_audio(model)
+
+    #: ``(message_open, answer_open, message_end)`` token ids of ``spec.turn``, set at load.
+    _turn_ids: "tuple[int, int, int] | None" = None
+
+    def _answer_text(self, tok: Any, new_ids: Any, prompt_ids: Any) -> str:
+        """The text of one generated row. For a spec with a ``turn`` that is the content of
+        the turn's last answer message (:func:`last_answer_message`), not the thinking
+        messages and earlier answer messages before it; the prompt opened the first
+        message itself when it ends on the answer-open token (``spec.answer_prefix``)."""
+        if self._turn_ids is None:
+            return tok.decode(new_ids, skip_special_tokens=True)
+        opened = len(prompt_ids) > 0 and int(prompt_ids[-1]) == self._turn_ids[1]
+        content = last_answer_message([int(t) for t in new_ids], *self._turn_ids, opened=opened)
+        return tok.decode(content, skip_special_tokens=True)
 
     def _also_stop_on(self, target, token_ids: "list[int]", what: str) -> None:
         """Add *token_ids* to ``target.generation_config.eos_token_id``."""
@@ -472,7 +497,7 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
         def run(enc: Any) -> list[str]:
             with torch.no_grad():
                 out = model.generate(**enc, **decoding)
-            return [tok.decode(_new_tokens(row, prompt), skip_special_tokens=True)
+            return [self._answer_text(tok, _new_tokens(row, prompt), prompt)
                     for row, prompt in zip(out, enc["input_ids"])]
 
         return self._in_batches(list(inputs), run)
@@ -600,6 +625,13 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
         tok = getattr(processor, "tokenizer", processor)
         stop = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
         stop_ids = set(stop) if isinstance(stop, (list, tuple)) else {stop}
+        ends: dict[str, Any] = {}
+        if self._turn_ids is not None:
+            # A model that writes several messages per turn: the tokens read are those of
+            # its first message. What follows is another message (thinking, a restated
+            # answer), which is not this one's continuation.
+            stop_ids = {*stop_ids, self._turn_ids[2]} - {None}
+            ends = {"eos_token_id": sorted(stop_ids)}
 
         def run(enc: Any) -> list[list[TokenLogprob]]:
             with torch.no_grad():
@@ -609,6 +641,7 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
                     do_sample=False,
                     output_scores=True,
                     return_dict_in_generate=True,
+                    **ends,
                 )
             rows: list[list[TokenLogprob]] = []
             for row, prompt in enumerate(enc["input_ids"]):

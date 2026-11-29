@@ -89,7 +89,7 @@ def load_model(resolved: Resolved, args, task: T.Task):
         # a spec that answers directly by opening the answer in the prompt (answer_prefix)
         # thinks again once the prompt stops doing so
         spec = replace(spec, chat_template_kwargs={**spec.chat_template_kwargs, "enable_thinking": True},
-                       answer_prefix="", answer_stop=())
+                       answer_prefix="", answer_stop=())   # spec.turn stays: the answer is still the last message
     loop_passes = getattr(args, "loop_passes", None)
     if loop_passes is not None:
         if spec.loop is None:

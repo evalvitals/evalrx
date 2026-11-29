@@ -206,6 +206,40 @@ def _new_tokens(out: Any, input_ids: Any) -> Any:
     return out
 
 
+def last_answer_message(ids: "list[int]", message_open: int, answer_open: int, message_end: int, *,
+                        opened: bool) -> "list[int]":
+    """The content tokens of the last answer message of a generated turn.
+
+    The turn is cut at every *message_end*. A piece is an answer message when it holds
+    *answer_open*, and its content is what follows that token. With *opened* the prompt
+    itself opened an answer message, so the first piece is one from its first token.
+    Every other piece is another kind of message (thinking) or what follows the turn
+    (the end token, padding) and is left out. The last answer message that has any
+    content is returned, so a turn cut inside a later thinking message, or right after a
+    new answer message opened, still gives the answer written before it; ``[]`` when the
+    turn holds no answer message with content.
+
+    A turn with none of the three tokens is returned whole unless *opened*: that is not
+    a model writing messages (a raw prompt). One that opens a message (*message_open*)
+    and is cut before any answer message gives ``[]``, not its thinking.
+    """
+    if not opened and not {message_open, answer_open, message_end} & set(ids):
+        return list(ids)
+    pieces: "list[list[int]]" = [[]]
+    for token in ids:
+        if token == message_end:
+            pieces.append([])
+        else:
+            pieces[-1].append(token)
+    answers = []
+    for index, piece in enumerate(pieces):
+        if answer_open in piece:
+            answers.append(piece[len(piece) - piece[::-1].index(answer_open):])
+        elif index == 0 and opened:
+            answers.append(piece)
+    return next((content for content in reversed(answers) if content), [])
+
+
 def _collect_message_images(messages: list) -> list:
     """Extract images from chat messages in appearance order.
 
