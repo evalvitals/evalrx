@@ -1,8 +1,8 @@
-"""The looped-model layer of route S: ``loop_contrast`` at the other pass counts.
+"""The looped-model layers of routes U and S: ``loop_contrast`` at the other pass counts.
 
-The layer is not part of ``LAYERS``. A layer no tool can answer still counts as a
-coverage unit, so adding it for every model would change the value of every
-candidate on the models that cannot run it; the host adds it
+The layers are not part of ``LAYERS``. A layer no tool can answer still counts as a
+coverage unit, so adding one for every model would change the value of every
+candidate on the models that cannot run it; the host adds them
 (``with_loop_layers``) for a model with a pass count to set.
 """
 
@@ -42,9 +42,43 @@ def _cases() -> CaseBatch:
     return CaseBatch(cases)
 
 
-def _triage(tmp_path, model, layers, scheduler="rules"):
+class _Wavering(LoopedFakeModel):
+    """Answers a "waver" question "No" when asked plainly and "Yes" on every second sampled draw."""
+
+    def generate(self, inputs, **kwargs) -> str:
+        text = super().generate(inputs, **kwargs)
+        prompt = str(getattr(inputs, "prompt", inputs))
+        if "waver" in prompt and kwargs.get("temperature"):
+            self.draws = getattr(self, "draws", {})
+            self.draws[prompt] = self.draws.get(prompt, 0) + 1
+            return "Yes" if self.draws[prompt] % 2 else text
+        return text
+
+
+def _wavering_answer(prompt: str, passes: int) -> str:
+    """ "waver" questions are right at 1 and 2 passes and wrong from the run's 3 on."""
+    if "waver" in prompt:
+        return "Yes" if passes <= 2 else "No"
+    return _answer(prompt, passes)
+
+
+def _cases_with(kinds: tuple[str, ...]) -> CaseBatch:
+    done = {"finish_reason": "stop"}
+    cases = []
+    for i in range(6):
+        for kind in kinds:
+            cases.append(FailureCase(id=f"{kind}{i}", inputs=Inputs(prompt=f"Q{i} {kind}?"), expected="Yes",
+                                     observed="No", label=Label.FAIL, metadata=dict(done)))
+        for kind in ("plain", "plain-too")[:len(kinds)]:
+            cases.append(FailureCase(id=f"{kind}{i}", inputs=Inputs(prompt=f"Q{i} {kind}?"), expected="Yes",
+                                     observed="Yes", label=Label.PASS, metadata=dict(done)))
+    return CaseBatch(cases)
+
+
+def _triage(tmp_path, model, layers, scheduler="rules", cases=None):
     ident = {"spec": "fake-loop", "arch": {"loop_passes": 3}, "generation": {"max_new_tokens": 16}}
-    return run_triage(model, _cases(), out_dir=tmp_path, model_identity=ident, n_fail=12, task_kind="yes_no",
+    return run_triage(model, cases if cases is not None else _cases(), out_dir=tmp_path, model_identity=ident,
+                      n_fail=12, task_kind="yes_no",
                       host_assumed_finish=True, scheduler=scheduler, layers=layers, progress=None,
                       analyzer_kwargs={"self_consistency": {"gen_kwargs": {"temperature": 1.0}}})
 
@@ -53,13 +87,18 @@ def _follow_ups(report):
     return {f["key"]: f for f in report["follow_ups"]}
 
 
-def test_the_loop_layer_sits_after_the_last_black_box_layer_of_s_and_outside_the_default_rules():
+def test_the_loop_layers_follow_the_last_black_box_layer_of_their_route_outside_the_default_rules():
     assert [x.rule_id for x in LAYERS if x.route == "S"] == ["Sb", "S1", "S2", "S3"]
     assert [x.rule_id for x in with_loop_layers() if x.route == "S"] == ["Sb", "Sp", "S1", "S2", "S3"]
-    assert [x for x in with_loop_layers() if x.rule_id != "Sp"] == list(LAYERS)
+    assert [x.rule_id for x in with_loop_layers() if x.route == "U"] == ["U1", "U2", "Up"]
+    assert [x for x in with_loop_layers() if x.rule_id not in ("Up", "Sp")] == list(LAYERS)
     assert "loop_contrast" not in {s.analyzer for s in candidate_steps(LAYERS)}
-    (step,) = candidate_steps(LOOP_LAYERS)
-    assert step.analyzer == "loop_contrast" and step.needs_answer and not step.first_token and step.reuse
+    up, sp = candidate_steps(LOOP_LAYERS)
+    # one key, so the two routes share the step's observations and its PASS controls
+    assert up.name == sp.name == "loop_contrast" and up.config == sp.config == {}
+    assert (up.route, sp.route) == ("Up", "Sp")
+    for step in (up, sp):
+        assert step.analyzer == "loop_contrast" and step.needs_answer and not step.first_token and step.reuse
 
 
 def test_the_layers_readings_are_carded_and_none_restates_the_label():
@@ -86,6 +125,34 @@ def test_a_looped_model_is_asked_at_its_other_pass_counts_on_route_s(tmp_path, s
     assert state["state"] == "done" and state["via"] == "loop_contrast"
     assert model.loop_passes() == 3
     assert report["checks"]["only_rule_actions"] and report["checks"]["no_zero_for_failure"]
+
+
+def test_an_answer_that_moves_under_sampling_is_asked_at_the_other_pass_counts_on_route_u(tmp_path):
+    model = _Wavering(_wavering_answer, passes=3, modalities={"text"})
+    report = _triage(tmp_path, model, with_loop_layers(), cases=_cases_with(("waver",)))
+    assert {tuple(r["routes"]) for r in report["cases"] if r["label"] == "fail"} == {("U",)}
+    row = _follow_ups(report)["loop_contrast"]
+    assert (row["route"], row["rule_id"], row["statuses"]) == ("U", "Up", [OK])
+    fail, control = row["reading"]["route_fail"]["means"], row["reading"]["controls"]["means"]
+    # every wavering answer is another one below the run's 3 passes and the same one above
+    assert (fail["pass_flip_fewer"], fail["pass_flip_more"], fail["pass_flip_rate"]) == (1.0, 0.0, 0.5)
+    assert set(control.values()) == {0.0}
+    state = next(x for r in report["routes"] if r["route"] == "U" for x in r["layers"] if x["rule_id"] == "Up")
+    assert state["state"] == "done" and state["via"] == "loop_contrast"
+    assert model.loop_passes() == 3
+
+
+def test_routes_u_and_s_share_one_pass_count_step(tmp_path):
+    model = _Wavering(_wavering_answer, passes=3, modalities={"text"})
+    report = _triage(tmp_path, model, with_loop_layers(), cases=_cases_with(("waver", "stuck")))
+    routes = {r["case_id"]: tuple(r["routes"]) for r in report["cases"] if r["label"] == "fail"}
+    assert set(routes.values()) == {("U",), ("S",)}
+    states = {x["rule_id"]: x for r in report["routes"] for x in r["layers"] if x["rule_id"] in ("Up", "Sp")}
+    assert {k: (v["state"], v["via"]) for k, v in states.items()} == {"Up": ("done", "loop_contrast"),
+                                                                       "Sp": ("done", "loop_contrast")}
+    # no case is asked twice at one other count: the second route reads what the first one measured
+    asked = [(prompt, passes) for prompt, passes in model.asked if passes != 3]
+    assert len(asked) == len(set(asked))
 
 
 def test_the_default_rules_never_change_the_pass_count(tmp_path):
