@@ -93,6 +93,9 @@ class PatchscopeAnalyzer(Analyzer):
         "image/audio tokens into words."
     )
     requires = frozenset({Capability.HIDDEN_STATES, Capability.LOGITS})
+    #: depths, bands and patch sites are execution steps (a layer on a plain stack)
+    execution_steps = True
+    writes_residual = True
     applies_to_modalities = frozenset({"text", "image", "video", "audio"})
     signal_docs = {
         "ps_final_prob": ("Answer prob. at the output", "Probability the model itself gives the target answer (summed over its surface forms, e.g. 'Yes' and ' Yes')."),
@@ -136,7 +139,7 @@ class PatchscopeAnalyzer(Analyzer):
 
         module = torch_module(model, self.name)
         stack = decoder_stack(module)
-        n_layers = stack.n_layers
+        n_layers = stack.n_steps                 # depth counts layer executions
         layers = layer_points(n_layers, self.n_points)
         media_at = layer_points(n_layers, self.media_layers + 1)[1:] if self.media_layers > 0 else []
         mid = [layer for layer in layers if n_layers / 3 <= layer < 2 * n_layers / 3] or layers
@@ -171,17 +174,9 @@ class PatchscopeAnalyzer(Analyzer):
         # The patch itself must be inert: writing the target's own residual back.
         check_layer = layers[len(layers) // 2]
         with torch.no_grad():
-            own: dict[str, Any] = {}
-
-            def grab(mod, args, kwargs):
-                own["h"] = (args[0] if args else kwargs["hidden_states"])[0, placeholder].detach().clone()
-
-            handle = stack.layers[check_layer].register_forward_pre_hook(grab, with_kwargs=True)
-            try:
+            with residual_hooks(model, capture={check_layer: [placeholder]}, analyzer=self.name) as own:
                 plain = module(input_ids=torch.tensor([prompt_ids], device=device)).logits[0, placeholder].float()
-            finally:
-                handle.remove()
-            patched = decode([(check_layer, own["h"])])[0]
+            patched = decode([(check_layer, own.captured[check_layer][0])])[0]
         patch_diff = float((patched - plain).abs().max())
         scale = max(1.0, float(plain.abs().max()))
         fidelity = {"faithful": patch_diff <= 1e-3 * scale, "max_diff": round(patch_diff, 6),
@@ -293,6 +288,7 @@ class PatchscopeAnalyzer(Analyzer):
             "skip_reasons": dict(skipped),
             "n_layers": n_layers,
             "layers_read": layers,
+            **({"execution": stack.plan.describe()} if stack.plan.looped else {}),
             "target": self.target,
             "target_prompt": self.target_prompt,
             "patch_check_max_diff": round(patch_diff, 6),

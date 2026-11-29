@@ -6,6 +6,62 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed — white-box reads and edits are addressed by execution step
+
+A looped forward returns one hidden state and one attention map per layer execution (Dory:
+36 / 56 / 76 / 96 at 1 to 4 loops; TML-d24-varloop: 24 / 36 / 48 / 60 / 72 at 1 to 5
+passes), and a hook on a looped layer fires once per pass. `analyzers/_internals` indexed
+both by layer module. It now addresses execution steps: step `s` is the `s`-th layer
+execution of a forward, in the order the model runs them. On a plain decoder a step is a
+layer, so nothing changes there.
+
+- `evalrx.core.execution`: `ExecutionPlan` lists the executions (layer module, call, pass,
+  section) and is read from the live config at every use, so it follows
+  `Model.at_loop_passes`. `hf_local` leaves the spec's `LoopSpec` on the loaded module, and
+  a looped spec's `Trace.extras["execution"]` says which execution each hidden state and
+  attention map belongs to.
+- `_internals/sites.py`: `StepClock` counts a layer module's calls within one forward, so a
+  hook knows which step it is in. A looped module without the mark is caught at the first
+  forward, when a layer runs more often than the plan says.
+- `residual_hooks` / `batched_patch` take steps; `step_inputs` is new. A capture reads what
+  the layer reads: at the first layer of a pass that is not the previous step's output (Dory
+  adds its input section's output back in; Inkling restarts from the state before the
+  block). On a stack whose layers read other state besides the hidden state they are called
+  with (Inkling 2: block states, the previous pass's messages) captures work and patches
+  are refused.
+- The attention tap counts executions: an `AttentionEdit`'s `layers` are steps, `on_probs`
+  gets the step, and the fidelity check expects every execution of a softmax layer.
+- `DecoderStack` gains `plan`, `n_steps`, `step_attn`, `step_kinds`, `n_softmax_steps` and
+  `side_state`; its other lists stay indexed by layer module.
+- `Analyzer.execution_steps` (default `False`): on a looped model a white-box analyzer runs
+  only when it sets this. The others are refused there (`LoopedStackError`, the registry's
+  selection, the triage gate, the probe catalog), so an analyzer that still indexes the
+  decoder by layer module cannot report numbers read from the wrong executions.
+  `Analyzer.writes_residual` lets the triage gate say beforehand that a residual patch is
+  not possible on a stack with side state.
+- Moved to execution steps (10 of the 26 white-box analyzers): `attention_knockout`,
+  `attention_sensitivity`, `attention_temperature` (bands are thirds of the executions),
+  `embed_lens`, `patchscope`, `gradcam` (the depth or patch site is a step),
+  `generic_attention` (relevance is propagated through the executions), `logit_lens`,
+  `layer_contrast`, `tuned_lens` (one hidden state per execution). Their findings carry
+  `execution` on a looped model, and `n_layers` there counts executions. The other
+  white-box analyzers are refused on a looped model for now: `causal_trace`,
+  `attribution_patching`, `path_patching`, `head_attribution`, the attention readers
+  (`attention`, `attention_rollout`, `attention_sink`, `relative_attention`, `opera`),
+  `cka`, `linear_probe`, `token_entropy`, `vcd` and the weight-edit audits.
+- `HFLocalModel.unembed_weight()` folds a head's per-token logit scale into the weight
+  (Dory's `DoryLMHead`), so a lens readout `W @ norm(h)` is the head's own output. With
+  the bare weight the readout of the final state named another token than the model on
+  over half the positions of a random-init Dory.
+- `hf_local` grants `ATTENTION`, `HIDDEN_STATES`, `LOGITS` and `GRADIENTS` on a looped spec.
+- `dory1.0-4b` is `AttnSemantics.STANDARD`: on the checkpoint (eager, bf16, 1 to 4 loops)
+  the tap engages every execution and reproduces the logits exactly, and writing a step's
+  own state back changes nothing. The Inkling 2 loop specs stay `UNVERIFIED`: their
+  attention has per-token sinks, which the tap does not reproduce and refuses.
+
+Every analyzer's tool version includes `analyzers/_internals`, so ledger entries of
+white-box and black-box steps written before this change are measured again on read-back.
+
 ### Changed — `exact_or_numeric` reads a number with its unit as the number
 
 Against a gold that is a number, an answer that is one number followed by its unit is
@@ -87,12 +143,7 @@ matrix of the released benchmark is unchanged. What comes with them:
   logprobs within 1e-5. Dory is text-only and batches like any text spec (float32:
   identical; bfloat16: same texts, logprobs up to 0.04 apart).
 
-White-box analyzers do not run on a looped spec yet. A looped forward returns one hidden
-state and one attention map per layer execution (Dory: 36 / 56 / 76 / 96 at 1 to 4 loops),
-and a hook on a looped layer fires once per pass, while the analyzers and
-`analyzers/_internals` index both by layer module. `hf_local` therefore withholds
-`ATTENTION`, `HIDDEN_STATES`, `LOGITS` and `GRADIENTS` on a spec with a loop block, and
-those analyzers are reported unsupported instead of misreading the stack.
+White-box access on a looped spec is addressed by execution step; see the entry above.
 
 ### Added — `--reason-first`: Stage 0 can ask for the reasoning before the answer
 

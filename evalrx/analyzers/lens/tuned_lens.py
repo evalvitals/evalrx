@@ -94,6 +94,9 @@ class TunedLensAnalyzer(Analyzer):
         "own final output (tuned lens); reports how early and how stably the answer forms."
     )
     requires = frozenset({Capability.HIDDEN_STATES})
+    #: reads the trace's hidden states in the order the model produced them: one per layer
+    #: execution on a looped stack, where a depth is then a number of executions
+    execution_steps = True
     applies_to_modalities = frozenset({"text", "image"})
     signal_docs = {
         "tl_decision_frac": ("Answer settles (tuned)", "Relative depth from which every tuned-lens layer already predicts the final answer token; late = the answer forms only at the top."),
@@ -157,9 +160,12 @@ class TunedLensAnalyzer(Analyzer):
                 train[layer].append(h[pick].detach().float().cpu())
 
         last_states: list[tuple[str, list]] = []
+        execution = None
         for case in rows:
-            hidden = model.forward(case.inputs, capture={Capability.HIDDEN_STATES}).require(
-                Capability.HIDDEN_STATES)
+            trace = model.forward(case.inputs, capture={Capability.HIDDEN_STATES})
+            execution = (trace.extras or {}).get("execution")
+            hidden = trace.require(Capability.HIDDEN_STATES)
+            del trace
             if self.fit_cases is None:
                 sample(hidden)
             last_states.append((case.id, [h[-1].detach().float().cpu() for h in hidden]))
@@ -211,6 +217,7 @@ class TunedLensAnalyzer(Analyzer):
             findings={
                 "n_cases_analyzed": len(per_case),
                 "n_layers": n_layers,
+                **({"execution": execution} if execution else {}),
                 "n_train_tokens": int(data[0].shape[0]) if data is not None else None,
                 "fit_on": "fit_cases" if self.fit_cases is not None else "batch",
                 "fit_kl_per_layer": [round(k, 4) for k in fit_kl],

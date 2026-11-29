@@ -20,7 +20,7 @@ from collections.abc import Generator, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from evalrx.core.capability import Capability, CapabilityError
+from evalrx.core.capability import STACK_CAPABILITIES, Capability, CapabilityError, LoopedStackError
 from evalrx.core.case import CaseBatch, FailureCase, as_casebatch
 
 if TYPE_CHECKING:
@@ -107,6 +107,25 @@ def run_probes(model: "Model", probes: Sequence[Probe[_T]], *, tolerant: bool = 
     return [results[index] for index in range(len(probes))]
 
 
+def looped_stack_gap(analyzer: Any, model: Any) -> "str | None":
+    """Why white-box *analyzer* (a class or an instance) cannot address *model*'s decoder,
+    or ``None``: the model loops over a block of its layers and the analysis does not
+    declare ``execution_steps``."""
+    if not set(getattr(analyzer, "requires", ()) or ()) & STACK_CAPABILITIES:
+        return None
+    if getattr(analyzer, "execution_steps", False):
+        return None
+    choices = getattr(model, "loop_choices", None)
+    try:
+        looped = bool(choices()) if callable(choices) else False
+    except Exception:  # noqa: BLE001 - a model that cannot say is not known to loop
+        looped = False
+    if not looped:
+        return None
+    return ("the model loops over a block of its decoder layers and this analysis indexes the "
+            "decoder by layer module; it has not been moved to execution steps")
+
+
 class Analyzer(ABC):
     """Abstract base for every analysis (sklearn-estimator style).
 
@@ -154,6 +173,24 @@ class Analyzer(ABC):
     #: Empty (the default) means the analysis needs no particular slot filled.
     #: Selection gates this against the slots the batch in hand actually fills.
     requires_modalities: frozenset[str] = frozenset()
+    #: True when the analysis addresses the decoder by execution step
+    #: (``analyzers/_internals/sites.py``), so it is also correct on a model that loops
+    #: over a block of its layers.
+    #:
+    #: A looped model (Dory, Inkling 2 loop) runs some layer modules several times per
+    #: forward: it returns one hidden state and one attention map per layer EXECUTION,
+    #: and a hook on a looped layer fires once per pass. An analysis written against
+    #: "one module, one depth" would read or edit the wrong executions there and still
+    #: report numbers. So the default is closed: on a looped model a white-box analysis
+    #: runs only when it sets this (:func:`looped_stack_gap`). It changes nothing on a
+    #: plain decoder, where a step is a layer.
+    execution_steps: bool = False
+    #: True when the analysis overwrites the residual stream entering a layer. On an
+    #: architecture whose layers read other state besides that hidden state (Inkling 2:
+    #: block states, the previous pass's messages) such a write replaces part of what the
+    #: layer reads and is refused (``analyzers/_internals/residual.py``); a host that
+    #: knows this beforehand reports the analysis as not runnable instead of failed.
+    writes_residual: bool = False
     #: ``metric name -> what it measures, in one plain sentence``.
     #:
     #: The analyzer is the only thing that knows what its own numbers mean, and
@@ -254,6 +291,9 @@ class Analyzer(ABC):
                 model=repr(model),
                 missing=missing,
             )
+        gap = looped_stack_gap(self, model)
+        if gap:
+            raise LoopedStackError(analyzer=self.name, model=repr(model), reason=gap)
 
     def __repr__(self) -> str:
         params = ", ".join(f"{k}={v!r}" for k, v in self.get_params().items())

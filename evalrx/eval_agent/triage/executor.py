@@ -48,12 +48,37 @@ if TYPE_CHECKING:
     from evalrx.core.model import Model
 
 
+def _side_state(model: Any) -> "tuple[str, ...]":
+    """State a decoder layer of *model* reads besides its hidden-state argument; ``()`` for a
+    model without a local torch module."""
+    loaded = getattr(model, "_loaded", None) if getattr(model, "_hf", True) is not None else None
+    module = loaded[0] if isinstance(loaded, tuple) else None
+    if module is None:
+        return ()
+    try:
+        from evalrx.analyzers._internals.access import decoder_stack
+
+        return decoder_stack(module).side_state
+    except Exception:  # noqa: BLE001 - no discoverable stack: nothing to say here
+        return ()
+
+
 def gate(analyzer: "Analyzer", model: Any, cases: "CaseBatch") -> "str | None":
     """Why *analyzer* cannot run here, or ``None`` when its preconditions hold."""
     have: frozenset = getattr(model, "capabilities", frozenset()) or frozenset()
     missing = sorted(c.value for c in set(getattr(analyzer, "requires", ())) - set(have))
     if missing:
         return f"model lacks capabilities {missing}"
+    from evalrx.core.analyzer import looped_stack_gap
+
+    gap = looped_stack_gap(analyzer, model)
+    if gap:
+        return gap
+    if getattr(analyzer, "writes_residual", False):
+        side = _side_state(model)
+        if side:
+            return (f"the decoder's layers also read {list(side)}: a residual patch would replace "
+                    "only part of what a layer reads")
     slots = set(getattr(analyzer, "requires_modalities", ()) or ())
     if slots and not any(getattr(c.inputs, s, None) is not None for c in cases for s in slots):
         return f"no planned case fills a {sorted(slots)} slot"

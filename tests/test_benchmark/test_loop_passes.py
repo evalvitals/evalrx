@@ -56,11 +56,11 @@ def test_a_count_the_model_cannot_run_stops_the_run_before_anything_loads(argv, 
         _load(*argv, model=model, backend=backend)
 
 
-def test_eager_attention_on_a_looped_spec_is_a_code_path_not_a_capture_request():
-    """Inkling 2 loop has no SDPA dispatch, so it runs eager; hf_local withholds the
-    attention capture on looped specs, and asking for it would refuse the model."""
+def test_eager_attention_asks_for_the_capture_on_a_looped_spec_as_on_any_other():
+    """A looped spec grants the capture capabilities; which white-box analyzers may read a
+    looped stack is decided per analyzer (``Analyzer.execution_steps``)."""
     model, _gen, _spec = _load("--attn-impl", "eager", model="tml-d24-varloop")
-    assert model.runtime.attn_impl == "eager" and Capability.ATTENTION not in model.capabilities
+    assert model.runtime.attn_impl == "eager" and Capability.ATTENTION in model.capabilities
     plain, _gen, _spec = _load("--attn-impl", "eager", model="qwen3.5-2b")
     assert Capability.ATTENTION in plain.capabilities
 

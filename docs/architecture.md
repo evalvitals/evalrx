@@ -233,10 +233,23 @@ the count and the counts the checkpoint may run with (`dory1.0-4b`: 1 to 4;
   case at every other count.
 - A looped forward returns one hidden state and one attention map per layer
   execution, not per layer module, and a hook on a looped layer fires once per
-  pass. The analyzers still index both by layer, so `hf_local` withholds
-  `ATTENTION`, `HIDDEN_STATES`, `LOGITS` and `GRADIENTS` on a looped spec. Every
-  white-box analyzer is reported unsupported there until the white-box access
-  addresses execution steps.
+  pass. White-box reads and edits are therefore addressed by execution step:
+  step `s` is the `s`-th layer execution of a forward (`evalrx.core.execution`,
+  `ExecutionPlan`), which on a plain decoder is layer `s`. `residual_hooks`,
+  `batched_patch` and the attention tap take steps, and a looped spec's
+  `Trace.extras["execution"]` lists them (`[layer, pass]` per step).
+- A white-box analyzer runs on a looped model only when it declares
+  `execution_steps = True`. One that still indexes the decoder by layer module
+  is refused there instead of reading the wrong executions. Moved so far:
+  `attention_knockout`, `attention_sensitivity`, `attention_temperature`,
+  `embed_lens`, `patchscope`, `gradcam`, `generic_attention`, `logit_lens`,
+  `layer_contrast`, `tuned_lens`.
+- A capture reads what the layer reads. At the first layer of a pass that is not
+  the previous step's output: Dory adds its input section's output back in, and
+  Inkling 2 restarts each pass from the state before the block. An Inkling 2
+  layer also reads block states and the previous pass's messages, so residual
+  patches are refused there, and its attention has per-token sinks, which the
+  tap does not reproduce.
 
 `ModelSpec.answer_prefix` is text appended to the rendered generation prompt, for
 a chat template that has no switch to turn thinking off. The Inkling 2 loop specs

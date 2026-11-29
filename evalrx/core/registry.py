@@ -67,6 +67,10 @@ class AnalyzerRegistry(_Registry["Analyzer"]):
         """Analyzer runs on *model* iff capabilities are satisfied AND modalities overlap."""
         if not model.supports(cls.requires):
             return False
+        from evalrx.core.analyzer import looped_stack_gap
+
+        if looped_stack_gap(cls, model):
+            return False
         model_modalities = getattr(model, "modalities", frozenset({"text"}))
         return bool(cls.applies_to_modalities & model_modalities)
 

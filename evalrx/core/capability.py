@@ -38,6 +38,11 @@ class Capability(str, Enum):
         return f"Capability.{self.name}"
 
 
+#: Capabilities through which an analysis reads or edits the decoder layer by layer.
+STACK_CAPABILITIES = frozenset({Capability.ATTENTION, Capability.HIDDEN_STATES, Capability.LOGITS,
+                                Capability.GRADIENTS})
+
+
 class CapabilityError(RuntimeError):
     """Raised when an analyzer is run on a model that lacks required capabilities."""
 
@@ -57,3 +62,15 @@ class CapabilityError(RuntimeError):
             f"This analysis requires a model that provides them "
             f"(typically a white-box / locally-deployed model)."
         )
+
+
+class LoopedStackError(CapabilityError):
+    """Raised when a white-box analysis that indexes the decoder by layer module is run on
+    a model that loops over a block of its layers (see ``Analyzer.execution_steps``)."""
+
+    def __init__(self, analyzer: str, model: str, reason: str) -> None:
+        RuntimeError.__init__(self, f"Analyzer '{analyzer}' cannot run on model '{model}': {reason}.")
+        self.analyzer = analyzer
+        self.model = model
+        self.missing = frozenset()
+        self.reason = reason

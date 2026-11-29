@@ -94,17 +94,14 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
         # template renders tools (declared per-model via spec.tool_calling).
         if spec.tool_calling:
             caps.add(Capability.TOOL_CALLS)
-        if spec.loop is not None:
-            # A looped stack returns one hidden state and one attention map per layer
-            # EXECUTION, and a hook on a looped layer fires once per pass, while the
-            # analyzers (and analyzers/_internals) index both by layer module. Until they
-            # address execution steps the capture capabilities are withheld here, so a
-            # white-box analyzer is reported unsupported instead of misreading the stack.
-            # forward() itself still captures for a caller that knows the layout.
-            caps -= {Capability.ATTENTION, Capability.HIDDEN_STATES, Capability.LOGITS, Capability.GRADIENTS}
-            # LOOP_PASSES: more than one pass count to choose from.
-            if spec.loop.variable:
-                caps.add(Capability.LOOP_PASSES)
+        # A looped stack returns one hidden state and one attention map per layer
+        # EXECUTION, and a hook on a looped layer fires once per pass. The capture
+        # capabilities are granted all the same: analyzers/_internals addresses execution
+        # steps, and a white-box analyzer that still indexes the decoder by layer module
+        # is refused on a looped model by Analyzer.execution_steps, not by a capability.
+        # LOOP_PASSES: more than one pass count to choose from.
+        if spec.loop is not None and spec.loop.variable:
+            caps.add(Capability.LOOP_PASSES)
         self.capabilities = frozenset(caps)
         unknown = sorted(set(runtime.arch) - set(self._ARCH_KEYS))
         if unknown:
@@ -184,6 +181,10 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
             if unknown:
                 raise ValueError(f"{self.spec.key}: spec.answer_stop tokens {unknown} are not in the vocabulary")
             self._also_stop_on(model, [int(i) for i in ids], "the answer's closing token")
+        # the white-box access reads the looped block's layout through this mark
+        from evalrx.core.execution import mark_looped
+
+        mark_looped(model, self.spec.loop)
         self._turn_ids = None
         if self.spec.turn is not None:
             tok = getattr(processor, "tokenizer", processor)
@@ -288,12 +289,24 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
             warnings.warn(msg, stacklevel=2)
 
     def unembed_weight(self):
-        """The lm_head / unembedding weight ``(vocab, dim)`` for logit-lens."""
+        """The lm_head / unembedding weight ``(vocab, dim)`` for logit-lens.
+
+        A head that scales each token's logit by a learned factor (Dory's ``DoryLMHead``:
+        ``logits = (W h) * logit_scale * logit_scale_factor``) is returned with that
+        factor folded into its rows, in float32, so ``W @ h`` is the head's own output.
+        With the bare weight the readout of the final state named another token than the
+        model on over half the positions of a random-init Dory.
+        """
         from evalrx.models.backends.hf.discover import get_unembed
 
         model, _ = self._loaded
         head = get_unembed(model)
-        return getattr(head, "weight", None)
+        weight = getattr(head, "weight", None)
+        scale = getattr(head, "logit_scale", None)
+        if weight is None or scale is None:
+            return weight
+        factor = scale.float() * float(getattr(head, "logit_scale_factor", 1.0))
+        return weight.float() * factor[:, None].to(weight.device)
 
     def final_norm(self):
         """The final normalization module before the unembed (``None`` if not found).
@@ -831,6 +844,13 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
             ttm = None
 
         extras: dict = {"attn_semantics": self.spec.attn_semantics.value}
+        if self.spec.loop is not None:
+            # hidden_states and attentions below hold one entry per layer EXECUTION, in
+            # this order (hidden_states has the embedding output first)
+            from evalrx.core.execution import execution_plan
+            from evalrx.models.backends.hf.discover import find_decoder_layers
+
+            extras["execution"] = execution_plan(model, len(find_decoder_layers(model)[0])).describe()
         if self.spec.vision is not None:
             image = getattr(inputs, "image", None) if isinstance(inputs, Inputs) else None
             video = getattr(inputs, "video", None) if isinstance(inputs, Inputs) else None

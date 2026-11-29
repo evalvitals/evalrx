@@ -49,15 +49,19 @@ def media_flow_edit(
 ) -> Iterator[None]:
     """Cut (``weight=0``) or scale what *queries* read from *media* in *layers*.
 
-    ``layers=None`` = every layer. Softmax layers scale renormalised (rows still
+    *layers* holds execution steps (:mod:`.sites`; a layer index on a plain
+    stack), ``None`` = every one. Softmax layers scale renormalised (rows still
     sum to one); linear layers scale the media's contribution to their output.
     """
     stack = decoder_stack(torch_module(model, analyzer))
     media = [int(m) for m in media]
     queries = None if queries is None else [int(q) for q in queries]
-    chosen = range(stack.n_layers) if layers is None else [int(i) for i in layers]
-    softmax = [i for i in chosen if stack.attn[i] is not None]
-    linear = [i for i in chosen if stack.linear[i] is not None]
+    chosen = range(stack.n_steps) if layers is None else [int(i) for i in layers]
+    kinds = stack.step_kinds
+    softmax = [i for i in chosen if kinds[i] == "softmax"]
+    # the linear edit hooks a module; a stack that loops over linear layers is refused
+    # (check_editable_attention), so here a step is its layer
+    linear = sorted({stack.plan.layer_of(i) for i in chosen if kinds[i] == "linear"})
     edits = []
     if softmax:
         edit = (knockout(media, queries=queries, layers=softmax) if weight == 0

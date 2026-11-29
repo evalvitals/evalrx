@@ -71,6 +71,8 @@ class AttentionSensitivityAnalyzer(Analyzer):
         "weakens the answer."
     )
     requires = frozenset({Capability.ATTENTION, Capability.LOGITS})
+    #: bands and edited layers are execution steps (a layer on a plain stack)
+    execution_steps = True
     applies_to_modalities = frozenset({"image", "video", "audio"})
     requires_modalities = frozenset({"image", "video", "audio"})
     signal_docs = {
@@ -111,7 +113,7 @@ class AttentionSensitivityAnalyzer(Analyzer):
 
         stack = decoder_stack(torch_module(model, self.name))
         check_editable_attention(model, self.name, stack)
-        layers = None if self.band == "all" else layer_bands(stack.n_layers)[self.band]
+        layers = None if self.band == "all" else layer_bands(stack.n_steps)[self.band]
         spec = CaptureSpec(to_cpu=False)
         log_span = math.log(self.up) - math.log(self.down)
 
@@ -160,7 +162,8 @@ class AttentionSensitivityAnalyzer(Analyzer):
             "n_cases_analyzed": n,
             "n_skipped": sum(skipped.values()),
             "skip_reasons": dict(skipped),
-            "n_layers": stack.n_layers,
+            "n_layers": stack.n_steps,
+            **({"execution": stack.plan.describe()} if stack.plan.looped else {}),
             "band": self.band,
             "weights": [self.down, self.up],
             "target": self.target,

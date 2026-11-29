@@ -10,8 +10,9 @@ number of passes from its config at every forward. What is pinned here:
 * a spec's ``answer_prefix`` ends every rendered prompt on both encode paths, and
   its ``answer_stop`` tokens end the generation;
 * a spec with a ``turn`` answers with the last answer message of the generated turn;
-* the capture capabilities are withheld on a looped spec (a forward returns one
-  hidden state per layer EXECUTION, which the analyzers do not address yet).
+* a looped spec grants the capture capabilities (a forward returns one hidden
+  state per layer EXECUTION; ``tests/test_analyzers/test_sites.py`` pins how the
+  white-box access addresses them and which analyzers may run).
 
 The last test builds the real Dory class at toy size (transformers >= 5.24).
 """
@@ -25,8 +26,10 @@ import pytest
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 
+from evalrx.core.analyzer import looped_stack_gap  # noqa: E402
 from evalrx.core.capability import Capability, CapabilityError  # noqa: E402
 from evalrx.core.case import Inputs  # noqa: E402
+from evalrx.core.registry import registry  # noqa: E402
 from evalrx.core.spec import AttnSemantics, LoopSpec, ModelSpec, TurnSpec, VisionSpec  # noqa: E402
 from evalrx.models.backends.base import RuntimeConfig  # noqa: E402
 from evalrx.models.backends.hf._util import last_answer_message  # noqa: E402
@@ -52,6 +55,7 @@ def test_dory_is_a_text_spec_with_one_to_four_loops():
     assert spec.loop.start_attr == "n_input_layers" and spec.loop.length_attr == "n_recurrent_layers"
     assert spec.loop.trained == () and spec.loop.variable   # the card names no training counts
     assert spec.module_paths.decoder_layers == "model.layers"
+    assert spec.attn_semantics is AttnSemantics.STANDARD      # checked with the attention tap on the checkpoint
 
 
 def test_the_two_inkling_loop_checkpoints_share_a_spec_shape_and_differ_in_their_counts():
@@ -83,14 +87,17 @@ def test_the_two_inkling_loop_checkpoints_share_a_spec_shape_and_differ_in_their
 
 
 @pytest.mark.parametrize("key,settable", [("dory1.0-4b", True), ("tml-d24-varloop", True), ("inkling-2-mini", False)])
-def test_a_looped_spec_offers_the_pass_count_and_withholds_the_capture(key, settable):
+def test_a_looped_spec_offers_the_pass_count_and_the_capture(key, settable):
     model = compose(get_spec(key), "hf_local", RuntimeConfig())
     assert (Capability.LOOP_PASSES in model.capabilities) is settable
-    assert not model.capabilities & WHITEBOX
+    assert WHITEBOX <= model.capabilities
     assert {Capability.GENERATE, Capability.LOGPROBS} <= model.capabilities
     assert model.loop_choices() == get_spec(key).loop.choices
-    with pytest.raises(CapabilityError):
-        compose(get_spec(key), "hf_local", RuntimeConfig(), want={Capability.ATTENTION})
+    # a white-box analyzer that indexes the decoder by layer module is refused all the same
+    by_layer = registry.analyzers.get("causal_trace")
+    assert not by_layer.execution_steps and looped_stack_gap(by_layer, model)
+    assert looped_stack_gap(registry.analyzers.get("patchscope"), model) is None
+    assert "causal_trace" not in registry.analyzers.names_compatible_with(model)
 
 
 def test_a_spec_without_a_loop_block_is_unchanged():
@@ -399,8 +406,16 @@ def test_on_the_real_dory_class_the_count_decides_how_many_times_the_block_runs(
             return len(hf(input_ids=ids, output_attentions=True, use_cache=False).attentions)
 
     assert model.loop_passes() == 3 and executions() == 10
+    # the backend leaves the spec's loop layout on the module, and a trace says which layer
+    # execution each of its hidden states and attention maps belongs to
+    trace = model.forward("abc", capture={Capability.HIDDEN_STATES, Capability.ATTENTION})
+    plan = trace.extras["execution"]
+    assert (plan["n_layers"], plan["n_steps"], plan["loop_start"], plan["loop_end"], plan["passes"]) == (6, 10, 2, 4, 3)
+    assert [layer for layer, _ in plan["steps"]] == [0, 1, 2, 3, 2, 3, 2, 3, 4, 5]
+    assert len(trace.attentions) == 10 and len(trace.hidden_states) == 11
     with model.at_loop_passes(1):
         assert executions() == 6
+        assert model.forward("abc", capture={Capability.LOGITS}).extras["execution"]["n_steps"] == 6
         one = hf(input_ids=ids).logits
     with model.at_loop_passes(4):
         assert executions() == 12

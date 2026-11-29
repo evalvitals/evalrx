@@ -72,6 +72,8 @@ class AttentionTemperatureAnalyzer(Analyzer):
         "of looking, different focus) and measures which way the answer's margin moves."
     )
     requires = frozenset({Capability.ATTENTION, Capability.LOGITS})
+    #: bands and edited layers are execution steps (a layer on a plain stack)
+    execution_steps = True
     applies_to_modalities = frozenset({"image", "video", "audio"})
     requires_modalities = frozenset({"image", "video", "audio"})
     signal_docs = {
@@ -121,11 +123,12 @@ class AttentionTemperatureAnalyzer(Analyzer):
 
         stack = decoder_stack(torch_module(model, self.name))
         check_editable_attention(model, self.name, stack)
-        chosen = range(stack.n_layers) if self.band == "all" else layer_bands(stack.n_layers)[self.band]
-        layers = [i for i in chosen if stack.attn[i] is not None]
+        chosen = range(stack.n_steps) if self.band == "all" else layer_bands(stack.n_steps)[self.band]
+        step_attn = stack.step_attn
+        layers = [i for i in chosen if step_attn[i] is not None]
         if not layers:
             raise ValueError(f"{self.name}: no softmax attention layer in band {self.band!r} "
-                             f"(layer kinds: {stack.kinds}); there is no temperature to set")
+                             f"(layer kinds: {stack.step_kinds}); there is no temperature to set")
         spec = CaptureSpec(to_cpu=False)
         log_span = math.log(self.flat) - math.log(self.sharp)
 
@@ -198,7 +201,8 @@ class AttentionTemperatureAnalyzer(Analyzer):
             "n_cases_analyzed": n,
             "n_skipped": sum(skipped.values()),
             "skip_reasons": dict(skipped),
-            "n_layers": stack.n_layers,
+            "n_layers": stack.n_steps,
+            **({"execution": stack.plan.describe()} if stack.plan.looped else {}),
             "band": self.band,
             "scope": self.scope,
             "temperatures": [self.sharp, self.flat],

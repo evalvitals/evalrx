@@ -71,6 +71,8 @@ class GenericAttentionExplainability(Analyzer):
         "where in the image."
     )
     requires = frozenset({Capability.ATTENTION, Capability.GRADIENTS, Capability.LOGITS})
+    #: relevance is propagated through the layer executions in the order the model runs them
+    execution_steps = True
     applies_to_modalities = frozenset({"text", "image"})
     signal_docs = {
         "rel_margin": ("Answer margin", "Logit margin of the target answer token being explained."),
@@ -118,7 +120,7 @@ class GenericAttentionExplainability(Analyzer):
 
         stack = decoder_stack(torch_module(model, self.name))
         check_editable_attention(model, self.name, stack)
-        n_layers = stack.n_layers
+        n_layers = stack.n_steps                 # one mixing matrix per layer execution
         spec = CaptureSpec(with_grad=True, to_cpu=False)
 
         per_case: list[dict[str, Any]] = []
@@ -226,6 +228,7 @@ class GenericAttentionExplainability(Analyzer):
             "n_skipped": sum(skipped.values()),
             "skip_reasons": dict(skipped),
             "n_layers": n_layers,
+            **({"execution": stack.plan.describe()} if stack.plan.looped else {}),
             "target": self.target,
             "tap_fidelity": gate.summary(),
             "top_relevant_tokens": first["top"] if first else [],

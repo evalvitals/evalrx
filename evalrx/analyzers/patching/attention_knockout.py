@@ -49,7 +49,10 @@ _BANDS = ("early", "mid", "late")
 
 
 def layer_bands(n_layers: int) -> "dict[str, list[int]]":
-    """Split ``range(n_layers)`` into contiguous early / mid / late thirds."""
+    """Split ``range(n_layers)`` into contiguous early / mid / late thirds.
+
+    The callers pass the number of execution steps: on a looped stack a band is a
+    third of the layer executions, in the order the model runs them."""
     a, b = round(n_layers / 3), round(2 * n_layers / 3)
     return {"early": list(range(0, a)), "mid": list(range(a, b)), "late": list(range(b, n_layers))}
 
@@ -80,6 +83,8 @@ class AttentionKnockoutAnalyzer(Analyzer):
         "much the answer's margin drops; near-zero drop = the answer ignored the media."
     )
     requires = frozenset({Capability.ATTENTION, Capability.LOGITS})
+    #: depths, bands and patch sites are execution steps (a layer on a plain stack)
+    execution_steps = True
     applies_to_modalities = frozenset({"image", "video", "audio"})
     requires_modalities = frozenset({"image", "video", "audio"})
     signal_docs = {
@@ -117,7 +122,7 @@ class AttentionKnockoutAnalyzer(Analyzer):
 
         stack = decoder_stack(torch_module(model, self.name))
         check_editable_attention(model, self.name, stack)
-        bands = layer_bands(stack.n_layers)
+        bands = layer_bands(stack.n_steps)
         spec = CaptureSpec(to_cpu=False)
 
         def last_logits(inputs: Any) -> Any:
@@ -172,8 +177,9 @@ class AttentionKnockoutAnalyzer(Analyzer):
             "n_cases_analyzed": n,
             "n_skipped": sum(skipped.values()),
             "skip_reasons": dict(skipped),
-            "n_layers": stack.n_layers,
+            "n_layers": stack.n_steps,
             "layer_bands": {k: [v[0], v[-1] + 1] if v else [] for k, v in bands.items()},
+            **({"execution": stack.plan.describe()} if stack.plan.looped else {}),
             "media_slot": slots.most_common(1)[0][0],
             "target": self.target,
             "queries": self.queries,

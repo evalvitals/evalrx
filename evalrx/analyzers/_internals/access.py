@@ -12,8 +12,16 @@ import sys
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from evalrx.analyzers._internals.sites import ExecutionPlan, execution_plan
+
 if TYPE_CHECKING:
     from evalrx.core.model import Model, Trace
+
+#: Arguments of a decoder layer's ``forward`` that carry state besides the hidden state it
+#: is called with (Inkling 2: the block states every layer attends over, the previous
+#: pass's messages). Overwriting the hidden state alone then replaces part of what the
+#: layer reads.
+SIDE_STATE_ARGS = ("block_states", "messages")
 
 #: Architectures the write-side analyzers can edit. ``standard``: every decoder
 #: layer is a dense token×token softmax that the registered attention function
@@ -69,6 +77,9 @@ def check_editable_attention(model: "Model", analyzer: str, stack: "DecoderStack
             f"{analyzer}: decoder layers {bad[:8]} have neither softmax attention nor a "
             "supported linear-attention mixer, so an edit would skip them."
         )
+    if stack is not None and stack.plan.looped and stack.n_linear:
+        raise ValueError(f"{analyzer}: the linear-attention edit counts one call per layer and "
+                         "this stack loops over its layers")
 
 
 def is_delta_rule_mixer(module: Any) -> bool:
@@ -90,11 +101,19 @@ def is_delta_rule_mixer(module: Any) -> bool:
 
 @dataclass
 class DecoderStack:
-    """The language decoder's layers, their token mixers, and their owner.
+    """The language decoder's layers, their token mixers, their owner, and the order
+    they run in.
 
     ``attn[i]`` is the softmax self-attention module or ``None``; ``linear[i]``
     the gated-delta-rule mixer or ``None``; ``kinds[i]`` is ``"softmax"``,
-    ``"linear"`` or ``None`` (a mixer none of the edits understand).
+    ``"linear"`` or ``None`` (a mixer none of the edits understand). These lists
+    are indexed by layer MODULE.
+
+    Reads and edits are addressed by execution STEP (:mod:`.sites`): ``plan``
+    lists the layer executions of one forward, ``n_steps`` of them, and
+    ``step_attn`` / ``step_kinds`` are the per-module lists laid out by step. On
+    a plain stack a step is a layer and ``n_steps == n_layers``; a looped stack
+    has more steps than modules.
     """
 
     layers: Any          # nn.ModuleList
@@ -102,14 +121,49 @@ class DecoderStack:
     attn: list           # per layer: softmax attention submodule or None
     parent: Any          # module owning ``layers`` (the text model)
     linear: list = field(default_factory=list)  # per layer: delta-rule mixer or None
+    plan: ExecutionPlan = None  # type: ignore[assignment]  # None -> a plain stack: every layer once
 
     def __post_init__(self) -> None:
         if not self.linear:
             self.linear = [None] * len(self.attn)
+        if self.plan is None:
+            self.plan = ExecutionPlan(len(self.layers))
 
     @property
     def n_layers(self) -> int:
+        """Layer modules. A depth, a band or a readout position counts steps: ``n_steps``."""
         return len(self.layers)
+
+    @property
+    def n_steps(self) -> int:
+        """Layer executions of one forward."""
+        return self.plan.n_steps
+
+    @property
+    def step_attn(self) -> list:
+        """Per step: the softmax attention module that runs there, or ``None``."""
+        return [self.attn[s.layer] for s in self.plan.steps]
+
+    @property
+    def step_kinds(self) -> "list[str | None]":
+        kinds = self.kinds
+        return [kinds[s.layer] for s in self.plan.steps]
+
+    @property
+    def n_softmax_steps(self) -> int:
+        """Executions of a softmax attention in one forward."""
+        return sum(a is not None for a in self.step_attn)
+
+    @property
+    def side_state(self) -> "tuple[str, ...]":
+        """State a layer reads besides its hidden-state argument (:data:`SIDE_STATE_ARGS`)."""
+        import inspect
+
+        found: list[str] = []
+        for cls in {type(layer) for layer in self.layers}:
+            params = inspect.signature(cls.forward).parameters
+            found += [name for name in SIDE_STATE_ARGS if name in params and name not in found]
+        return tuple(name for name in SIDE_STATE_ARGS if name in found)
 
     @property
     def kinds(self) -> "list[str | None]":
@@ -148,7 +202,8 @@ def decoder_stack(module: Any) -> DecoderStack:
     attn = [getattr(layer, "self_attn", None) for layer in layers]
     linear = [None if a is not None else (lambda m: m if is_delta_rule_mixer(m) else None)(
         getattr(layer, "linear_attn", None)) for layer, a in zip(layers, attn)]
-    return DecoderStack(layers=layers, path=path, attn=attn, parent=parent, linear=linear)
+    return DecoderStack(layers=layers, path=path, attn=attn, parent=parent, linear=linear,
+                        plan=execution_plan(module, len(layers)))
 
 
 def layer_points(n_layers: int, n_points: int) -> list[int]:

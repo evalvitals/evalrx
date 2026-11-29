@@ -17,12 +17,20 @@ Hybrid stacks (softmax + gated-delta-rule linear attention):
   4.57+): an image is represented by its 16 placeholder tokens with no pixels,
   which is all the analyzers' position logic needs.
 
+A looped stack:
+
+* ``"dory"`` — a real Dory (transformers 5.24+, see :data:`HAS_DORY`): 6 layer
+  modules = 2 input + 2 recurrent + 2 output, the recurrent block run 3 times,
+  so a forward makes 10 layer executions. Text-only, images as placeholder
+  tokens like ``"qwen3_next"``. The module carries the ``LoopSpec`` mark the
+  ``hf_local`` backend leaves, and the handle has the pass-count knob.
+
 Images are 16×16 PIL images: 8×8 patches of 2 px, merged 2×2 → 16 image tokens.
 """
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import Any
 
@@ -32,8 +40,9 @@ import transformers
 
 from evalrx.core.capability import Capability
 from evalrx.core.case import Inputs
+from evalrx.core.execution import execution_plan, mark_looped
 from evalrx.core.model import Model, Trace
-from evalrx.core.spec import AttnSemantics
+from evalrx.core.spec import AttnSemantics, LoopSpec
 from evalrx.core.tokentype import TokenTypeMap
 from evalrx.models.backends.hf._util import media_encoders_without_grad
 
@@ -46,8 +55,14 @@ TOKENS_SIDE = GRID // MERGE     # 4 merged tokens per side → 16 image tokens
 HAS_QWEN3_5 = hasattr(transformers, "Qwen3_5ForConditionalGeneration")
 #: Families whose stack mixes softmax and linear attention.
 HYBRID_FAMILIES = ("qwen3_next",) + (("qwen3_5",) if HAS_QWEN3_5 else ())
+HAS_DORY = hasattr(transformers, "DoryForCausalLM")
+#: Families whose stack loops over a block of its layers.
+LOOPED_FAMILIES = ("dory",) if HAS_DORY else ()
 #: Families without a vision tower: images enter as placeholder tokens only.
-TEXT_ONLY_FAMILIES = ("qwen3_next",)
+TEXT_ONLY_FAMILIES = ("qwen3_next", "dory")
+#: The tiny Dory's loop layout, as the registered spec declares it.
+DORY_LOOP = LoopSpec(passes_attr="n_recurrent_loops", choices=(1, 2, 3, 4), start_attr="n_input_layers",
+                     length_attr="n_recurrent_layers")
 
 # These models are tiny; on a many-core box torch's default one-thread-per-core
 # turns every matmul into scheduling contention (minutes instead of seconds).
@@ -98,6 +113,16 @@ def _build(family: str) -> Any:
             linear_conv_kernel_dim=4, mlp_only_layers=list(range(6)), num_experts=2,
             num_experts_per_tok=1)
         cls = transformers.Qwen3NextForCausalLM
+    elif family == "dory":
+        cfg = transformers.DoryConfig(
+            vocab_size=VOCAB, hidden_size=32, intermediate_size=64, num_hidden_layers=6,
+            num_attention_heads=4, num_key_value_heads=2, head_dim=8, max_position_embeddings=512,
+            n_input_layers=2, n_output_layers=2, n_recurrent_loops=3, sliding_window=64,
+            pad_token_id=0, bos_token_id=1, eos_token_id=2)
+        module = transformers.DoryForCausalLM(cfg).eval()
+        module.config._attn_implementation = "eager"
+        mark_looped(module, DORY_LOOP)
+        return module
     else:  # pragma: no cover - test helper misuse
         raise ValueError(family)
     return cls._from_config(cfg, attn_implementation="eager").eval()
@@ -130,6 +155,8 @@ class TinyVLM(Model):
                 Capability.HIDDEN_STATES}
         if gradients:
             caps.add(Capability.GRADIENTS)
+        if family in LOOPED_FAMILIES:
+            caps.add(Capability.LOOP_PASSES)
         self.capabilities = frozenset(caps)
         self.modalities = frozenset({"text", "image"})
         if family in HYBRID_FAMILIES and attn_semantics is AttnSemantics.STANDARD:
@@ -146,8 +173,28 @@ class TinyVLM(Model):
     def generate(self, inputs: Any, **kwargs: Any) -> str:
         return "x"
 
+    # -- the pass count of a looped family (what hf_local offers on a LoopSpec) --
+    def loop_choices(self) -> tuple:
+        return DORY_LOOP.choices if self.family in LOOPED_FAMILIES else ()
+
+    def loop_passes(self) -> "int | None":
+        return self._hf[0].config.n_recurrent_loops if self.family in LOOPED_FAMILIES else None
+
+    @contextmanager
+    def at_loop_passes(self, passes: int):
+        config = self._hf[0].config
+        before, config.n_recurrent_loops = config.n_recurrent_loops, passes
+        try:
+            yield
+        finally:
+            config.n_recurrent_loops = before
+
     def unembed_weight(self):
-        return self._hf[0].get_output_embeddings().weight
+        head = self._hf[0].get_output_embeddings()
+        scale = getattr(head, "logit_scale", None)       # Dory: a per-token logit scale, as hf_local folds it in
+        if scale is None:
+            return head.weight
+        return head.weight.float() * (scale.float() * head.logit_scale_factor)[:, None]
 
     def final_norm(self):
         from evalrx.models.backends.hf.discover import get_final_norm
@@ -188,6 +235,8 @@ class TinyVLM(Model):
                            text_pos=[i for i in range(len(ids)) if i not in img_set],
                            grids=grids, patches=patches, image_token_id=IMAGE_TOKEN)
         extras: dict = {"attn_semantics": self.spec.attn_semantics.value}
+        if self.family in LOOPED_FAMILIES:
+            extras["execution"] = execution_plan(module, len(module.model.layers)).describe()
         if image_pos:
             extras["image_token_mask"] = torch.tensor(ids) == IMAGE_TOKEN
             extras["image_spatial_shape"] = (TOKENS_SIDE, TOKENS_SIDE)

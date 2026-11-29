@@ -718,11 +718,12 @@ _add(ModelSpec(
 # 5.24.1. The pass count is a config value the model code reads at every forward
 # (``LoopSpec.passes_attr``), so one loaded checkpoint answers at any of its counts.
 _LOOPED_CAVEATS = (
-    "LOOPED stack: a forward returns one hidden state and one attention map per layer "
+    "looped: a forward returns one hidden state and one attention map per layer "
     "EXECUTION, not per layer module, and a hook on a looped layer fires once per pass. "
-    "The analyzers index both by layer, so hf_local withholds the capture capabilities "
-    "(attention, hidden states, logits, gradients) on a looped spec until they address "
-    "execution steps: only the black-box analyzers are offered",
+    "The white-box access addresses execution steps (analyzers/_internals/sites.py; a "
+    "trace's extras['execution'] lists them). A white-box analyzer runs on a looped spec "
+    "only when it declares execution_steps; one that still indexes the decoder by layer "
+    "module is refused there",
     "the pass count: --loop-passes / RuntimeConfig.arch['loop_passes'] sets it for a run, "
     "Model.at_loop_passes(n) for a block of calls; the benchmark records it in the run's "
     "model identity. Unset = the checkpoint's own",
@@ -734,7 +735,8 @@ _add(ModelSpec(
     min_transformers="5.24.0", is_reasoning=True,
     # the template defaults to thinking ON; False pre-fills an empty <think></think>
     chat_template_kwargs={"enable_thinking": False},
-    attn_semantics=AttnSemantics.UNVERIFIED,
+    # softmax attention under a causal (full or sliding-window) mask; see the caveat
+    attn_semantics=AttnSemantics.STANDARD,
     module_paths=ModulePaths(decoder_layers="model.layers"),
     loop=LoopSpec(
         passes_attr="n_recurrent_loops", choices=(1, 2, 3, 4),
@@ -746,11 +748,15 @@ _add(ModelSpec(
         "2 loops (56 layer executions), its card offers 1 to 4 and does not say which counts "
         "it was trained at. Read the block sizes off the LIVE config: config.json lists "
         "attention and MLP sub-blocks separately (72, 40 recurrent) and DoryConfig halves them",
-        "normalized GPT: hidden states stay on the unit sphere, a layer's residual update is "
-        "an interpolation, and the output head is its own class (DoryLMHead), so "
-        "lm_head(norm(h)) is not this model's readout of an intermediate state",
-        "sliding-window attention (1024) with full attention every fourth layer; "
-        "attn_semantics stays UNVERIFIED until the captured tensors are checked",
+        "normalized GPT: hidden states stay on the unit sphere and a layer's residual update "
+        "is an interpolation. The output head (DoryLMHead) multiplies each token's logit by a "
+        "learned factor; hf_local's unembed_weight() returns the weight with that factor "
+        "folded in, so a lens readout W @ norm(h) is the head's own output",
+        "sliding-window attention (1024) with full attention every fourth layer, softmax "
+        "in both. Checked on the checkpoint (eager, bf16, 1 to 4 loops): the attention tap "
+        "engages every layer execution (36 / 56 / 76 / 96) and reproduces the logits exactly, "
+        "so attention edits act on a token matrix. What the attention writes is then gated "
+        "per channel (s_gate) before o_proj, outside the attention function",
         "thinking is OFF here (enable_thinking=False on every render); text only; ~8 GB "
         "BF16. The GGUF sibling runs only on NVIDIA's llama.cpp fork and has no spec",
     ),
@@ -812,8 +818,16 @@ for _key, _repo, _choices, _note in (
             "NVFP4 + MXFP8 checkpoint (~20 GB, quant_method modelopt): transformers "
             "dequantizes the experts to BF16 at load, ~51 GB on the card, any CUDA GPU",
             "attention adds a relative position bias and per-token sinks and has no SDPA "
-            "dispatch (eager only: use --attn-impl auto or eager); attn_semantics stays "
-            "UNVERIFIED",
+            "dispatch (eager only: use --attn-impl auto or eager). The attention tap does not "
+            "reproduce sinks and refuses, so attn_semantics stays UNVERIFIED and attention "
+            "edits are refused; a captured row sums to less than one (the sink takes the rest)",
+            "a layer reads more than the hidden state it is called with: every layer attends "
+            "over the block states (earlier block-boundary states), and from the second pass "
+            "on a looped layer also gets messages from the previous pass. Residual captures "
+            "read the hidden-state argument at each of the 24 / 36 / 48 / 60 / 72 execution "
+            "steps (1 to 5 passes); residual patches are refused, since they would replace only "
+            "part of what the layer reads. Each later pass restarts from the state before the "
+            "looped block, so the state entering layer 6 in pass 2 is not layer 17's output",
             "padded batches on hf_local are checked against single inputs on "
             "TML-d24-varloop-research (float32, greedy, at 1, 3 and 5 passes; 12 text prompts, "
             "4 images of one size, 4 of different sizes): the same text on every input, "

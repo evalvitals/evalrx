@@ -169,10 +169,7 @@ def load_model(resolved: Resolved, args, task: T.Task):
     runtime = RuntimeConfig(device=device, dtype=args.dtype, attn_impl=attn, max_new_tokens=max_new,
                             apply_chat_template=True, sampling=sampling,
                             arch={"loop_passes": int(loop_passes)} if loop_passes is not None else {})
-    # eager is asked for the attention capture, except on a looped spec: hf_local withholds
-    # the capture there (see HFLocalModel.__init__), and eager is then only the code path
-    # a model without an SDPA dispatch runs on
-    want = {Capability.ATTENTION} if attn == "eager" and spec.loop is None else set()
+    want = {Capability.ATTENTION} if attn == "eager" else set()
     model = compose(spec, "hf_local", runtime, want)
     return model, gen, spec
 

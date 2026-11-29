@@ -52,6 +52,9 @@ class LogitLensAnalyzer(Analyzer):
 
     name = "logit_lens"
     requires = frozenset({Capability.HIDDEN_STATES})
+    #: reads the trace's hidden states in the order the model produced them: one per layer
+    #: execution on a looped stack, where a depth is then a number of executions
+    execution_steps = True
     applies_to_modalities = frozenset({"text", "image"})
 
     # Default cap sized for ENRICHED diagnosis batches: the per-layer fail/pass
@@ -84,8 +87,10 @@ class LogitLensAnalyzer(Analyzer):
         # Label-stratified subsample: a plain head is mostly PASS on an enriched
         # batch, starving the FAIL group that the downstream contrast needs.
         per_case, per_layer_top, n_layers = [], None, 0
+        execution = None
         for case in cases.stratified_head(self.max_cases):
             trace = model.forward(case.inputs, capture={Capability.HIDDEN_STATES})
+            execution = (trace.extras or {}).get("execution")
             hidden = trace.require(Capability.HIDDEN_STATES)  # list per layer: (seq, dim)
             n_layers = len(hidden)
 
@@ -134,6 +139,7 @@ class LogitLensAnalyzer(Analyzer):
             artifacts={"per_case": per_case},
             findings={
                 "n_layers": n_layers, "pos": self.pos,
+                **({"execution": execution} if execution else {}),
                 "n_cases_analyzed": len(per_case),
                 "final_norm_applied": norm is not None,
                 "per_layer_top": per_layer_top or [],
