@@ -40,6 +40,7 @@ _SIBLING_ROWS = (
     "| Attribution patching | `attribution_patching` | | | — | |\n"
     "| Path patching | `path_patching` | | | — | |\n"
     "| Attention temperature | `attention_temperature` | | | — | |\n"
+    "| Pass patching | `pass_patching` | | | — | |\n"
 )
 
 

@@ -17,6 +17,7 @@ self-registers on import.  Categories (full tables: docs/analyzers.md):
     patching/       causal tracing / attribution patching /
                     path patching / attention knockout /
                     attention sensitivity / temperature            — HIDDEN_STATES / ATTENTION (write)
+                    pass patching (looped models)                  — HIDDEN_STATES + LOOP_PASSES (write)
     geometry/       CKA / linear-probe                             — HIDDEN_STATES
     reasoning/      extraction/termination hygiene; arithmetic,
                     self-repair, step-value, knowledge split,

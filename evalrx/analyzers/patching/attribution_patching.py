@@ -9,7 +9,9 @@ patching estimates the effect of patching each SINGLE token ``t`` at each layer
 
 where ``h[l, t]`` is the residual stream ENTERING decoder layer ``l`` (the site
 ``causal_trace`` patches, under the same corruptions and noise draws; an
-execution step, so on a looped stack a layer of the block is one site per pass)
+execution step, so on a looped stack a layer of the block is one site per pass;
+on a stack whose layers read block states, the whole site state of
+:mod:`~evalrx.analyzers._internals.carried`, as ``causal_trace`` writes it)
 and ``ḡ`` is ``∂margin / ∂h[l, t]``:
 
 * ``ig_steps = 1`` — taken at one end: the CORRUPTED run for
@@ -267,7 +269,7 @@ class AttributionPatchingAnalyzer(Analyzer):
             recording = _recorded(mergers, record) if record is not None else nullcontext()
             with recording, noised, residual_hooks(
                     model, capture=dict.fromkeys(layers) if capture else None, replace=replace,
-                    keep_grad=grad, analyzer=self.name) as hooks:
+                    keep_grad=grad, carried=True, analyzer=self.name) as hooks:
                 trace = model.forward(inputs, capture={Capability.LOGITS},
                                       spec=CaptureSpec(with_grad=grad, to_cpu=False))
             return trace, hooks.captured
@@ -277,7 +279,7 @@ class AttributionPatchingAnalyzer(Analyzer):
             return margin.value(trace.require(Capability.LOGITS)[-1:])
 
         def gradients(margin: Any, trace: Any, states: dict) -> "tuple[list, list]":
-            """``(∂margin/∂h[l], h[l])`` per layer, both ``(seq, dim)``."""
+            """``(∂margin/∂h[l], h[l])`` per layer, both ``(seq, width of the site state)``."""
             hidden = [states[layer] for layer in layers]
             if not all(h.requires_grad for h in hidden):
                 raise RuntimeError(

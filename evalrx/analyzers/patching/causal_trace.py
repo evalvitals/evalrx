@@ -35,6 +35,13 @@ later pass starts again from the state before the loop (Dory adds the input
 section's output back in), which stays corrupted. The hand-off is therefore
 not looked for at those sites.
 
+On a stack whose layers read block states besides their hidden state (Inkling
+2) a restore writes the positions' whole site state
+(:mod:`evalrx.analyzers._internals.carried`): hidden state, block states, and
+in a pass after the first what the previous pass left for its messages. The
+restored positions then read nothing corrupted of their own for the rest of
+the pass.
+
 References:
 - Locating and Editing Factual Associations in GPT (ROME, causal tracing)
   Meng et al., NeurIPS 2022 — arXiv:2202.05262
@@ -285,7 +292,7 @@ class CausalTraceAnalyzer(Analyzer):
         slots: Counter = Counter()
         sites = sorted(set(points) | {0})
         for case in cases.stratified_head(self.max_cases):
-            with residual_hooks(model, capture={layer: None for layer in sites},
+            with residual_hooks(model, capture={layer: None for layer in sites}, carried=True,
                                 analyzer=self.name) as clean:
                 probe = model.forward(case.inputs, capture={Capability.LOGITS}, spec=spec)
             slot, media = media_positions(probe)

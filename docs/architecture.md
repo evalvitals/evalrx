@@ -232,7 +232,9 @@ the count and the counts the checkpoint may run with (`dory1.0-4b`: 1 to 4;
   `n` passes and then restores the count. `loop_contrast` uses it to re-ask each
   case at every other count, and `pass_lens` to read the answer token's
   distribution at each count (a run at `k` passes is the run's own pass `k` read
-  through the output section).
+  through the output section). `pass_patching` writes the state entering the
+  last pass of a run at another count into the run's own last pass, one group
+  of positions at a time, to see which positions carry the difference.
 - A looped forward returns one hidden state and one attention map per layer
   execution, not per layer module, and a hook on a looped layer fires once per
   pass. White-box reads and edits are therefore addressed by execution step:
@@ -253,10 +255,15 @@ the count and the counts the checkpoint may run with (`dory1.0-4b`: 1 to 4;
   restore there is partial by construction.
 - A capture reads what the layer reads. At the first layer of a pass that is not
   the previous step's output: Dory adds its input section's output back in, and
-  Inkling 2 restarts each pass from the state before the block. An Inkling 2
-  layer also reads block states and the previous pass's messages, so residual
-  patches are refused there, and its attention has per-token sinks, which the
-  tap does not reproduce.
+  Inkling 2 restarts each pass from the state before the block.
+- An Inkling 2 layer also reads block states and, from the second pass on, the
+  previous pass's messages. A residual write there carries the position's whole
+  site state (hidden state, block states, what the previous pass left for the
+  messages; `residual_hooks(..., carried=True)` captures it), and the hooks
+  hand the written block states to every later layer that reads them, because
+  the model keeps them in its own loop (`_internals/carried.py`). A side-state
+  layout the hooks do not know is refused (`Analyzer.writes_residual`). Its
+  attention has per-token sinks, which the tap does not reproduce.
 
 `ModelSpec.answer_prefix` is text appended to the rendered generation prompt, for
 a chat template that has no switch to turn thinking off. The Inkling 2 loop specs

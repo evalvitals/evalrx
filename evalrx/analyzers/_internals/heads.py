@@ -45,6 +45,16 @@ def out_proj(attn: Any) -> Any:
     return None
 
 
+def head_gap(stack: Any) -> "str | None":
+    """Why the heads of *stack* cannot be told apart: a layer whose token mixer has no
+    output projection this module recognises (``None`` when every layer has one)."""
+    missing = [layer for layer, mixer in enumerate(stack.mixers) if mixer is None or out_proj(mixer) is None]
+    if not missing:
+        return None
+    return (f"decoder layers {missing[:8]} have no recognised token mixer with an output projection "
+            f"({' / '.join(_OUT_PROJ_NAMES)}), so their heads cannot be read or frozen one by one")
+
+
 def n_heads_of(attn: Any, proj: Any) -> int:
     """Head count: the projection's input width over the head dim.
 

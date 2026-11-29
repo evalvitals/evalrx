@@ -6,6 +6,77 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed — residual writes carry the whole site state on block-state stacks (Inkling 2)
+
+An Inkling 2 layer reads more than the hidden state it is called with: the block states
+(the hidden states that entered earlier block-boundary layers) and, from the second pass
+of the looped block on, messages read from what the previous pass left. Residual patches
+were refused there. They now write all of it.
+
+- `analyzers/_internals/carried.py`. The site state at an execution step is, per position,
+  `[hidden | block states | the previous pass's block states after its first and its last
+  hidden state]`, one tensor that is sliced and stacked like a hidden state.
+  `residual_hooks(..., carried=True)` captures it (on a plain stack it is the hidden
+  state), and a write on such a stack takes a state that wide, or one without the last
+  part, which leaves the messages alone. A narrower write is refused.
+- The model keeps the block states in a local variable of its forward and appends the
+  hidden state it holds after a boundary layer, so replacing a layer's arguments would
+  give one block state two values. The hooks sit on every layer, on the message reader and
+  on the final reader, keep the block states as the model would carry them had its
+  variable been written, and hand them to every later reader of the chain the step belongs
+  to. The messages of the rest of the pass are computed again from the written memory. As
+  on Dory, a later pass starts again from the receiving run's state before the loop.
+- Checked against the model, on two toy Inkling 2 loop stacks (tests) and on
+  TML-d24-varloop in bf16 (3 ChartQA cases, 143 to 319 tokens, 16 of the 48 steps):
+  a run's own state written back changes no logit (0.0); with noise on every embedding
+  and every position's clean state written at one step, the logits are the clean run's
+  (0.0) before the loop, in the last pass and after it, and stay 32 to 44 logits away
+  inside an earlier pass, as they should. On the toy stacks also: a write at the embedding
+  output equals the model run on those embeddings, and the gradient with respect to a
+  site state matches a finite difference of writing to it.
+- `patchscope`, `causal_trace` and `attribution_patching` capture and write site states,
+  so they run on the Inkling 2 loop specs. Nothing changes on other models. On the 26
+  ChartQA cases of a triage sample of TML-d24-varloop (3 passes): `patchscope` passes its
+  own check (0.0) and reads the run's answer late (mean first depth 0.83 of 48 steps; the
+  probability jumps at the first layer after the loop); `causal_trace` traces 23 cases,
+  restoring the media embeddings recovers 1.0 and the hand-off sits at depth 0.80 to 0.85;
+  `attribution_patching` on 6 cases passes its own exact check on 3 (pooled gap 0.31 of
+  the media effect), so its estimates are weak on this model and say so.
+- A side-state layout the hooks do not know is still refused, and the triage gate says so
+  beforehand (`Analyzer.writes_residual`).
+- `path_patching` does not run on Inkling 2: the attention has no output projection that
+  splits into heads. `Analyzer.splits_heads` (set on `path_patching` and
+  `head_attribution`) and `heads.head_gap` let the triage gate report that as unsupported
+  instead of failed.
+- A file was added to `_internals`, so every analyzer's tool version changes and entries
+  of older ledgers are measured again when read back.
+
+### Added — pass patching (looped models)
+
+- `pass_patching` (`HIDDEN_STATES` + `LOGITS` + `LOOP_PASSES`): which positions carry the
+  difference a pass count makes. The donor is the same input at another pass count
+  (`donor="fewer"`, the default: one pass fewer; `"more"`; or a count). The state entering
+  the donor's last pass is written into the run's own last pass for the answer position,
+  the media tokens and the other prompt tokens in turn, and each group's share of the
+  margin difference is reported (`xp_share_last`, `xp_share_media`, `xp_share_text`), with
+  the group that alone brings the donor's answer where the donor answers differently
+  (`xp_flip_group`). `n_points > 1` repeats the patch at layers further into the last pass.
+- With every position written the run's last pass starts from what the donor's started
+  from, so the logits must be the donor's. The analyzer checks this on every case and
+  raises `FidelityError` otherwise (`patch_fidelity`). The difference was 0.0 on Dory 1.0
+  4B (2 passes, donors 1 and 3) and on TML-d24-varloop (3 passes, donors 2 and 4).
+- On the Inkling 2 loop the state entering a pass includes what the previous pass left for
+  its messages; a first pass has none, so neither the run nor the donor can be a single
+  pass there.
+- It reads the first generated token. On the 26 ChartQA cases of TML-d24-varloop the two
+  counts differ by a logit or more on 9 cases (donor 2) and 8 (donor 4), and the donor
+  answers differently on 4. Mean shares with one pass fewer: answer position 0.25, image
+  tokens 0.15, other prompt tokens 0.29, with single cases from -1.3 to 1.2, so no group
+  carries the difference by itself. Deeper into the last pass the answer position's share
+  rises to 0.60 and the other prompt tokens' falls to 0.10. On Dory's GSM8K sample one
+  case of 14 is traceable: the first token there starts the reasoning.
+- Not part of the triage rules.
+
 ### Added — pass lens (looped models) and router usage (mixture-of-experts models)
 
 Two read-only analyzers and the capability the second one needs.

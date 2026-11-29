@@ -135,6 +135,8 @@ class PathPatchingAnalyzer(Analyzer):
     execution_steps = True
     #: the noise corruption overwrites the embedding output
     writes_residual = True
+    #: senders are single heads, and every other head is frozen
+    splits_heads = True
     signal_docs = {
         "pp_margin_clean": ("Clean answer margin", "Logit margin of the target answer token with the media intact."),
         "pp_media_effect": ("Margin lost to corrupt media", "How much the answer margin falls when the media tokens are corrupted; near zero = the answer did not depend on the media."),
@@ -175,6 +177,7 @@ class PathPatchingAnalyzer(Analyzer):
 
         from evalrx.analyzers._internals.access import decoder_stack, media_positions, torch_module
         from evalrx.analyzers._internals.heads import (
+            head_gap,
             mixer_hooks,
             n_heads_of,
             out_proj,
@@ -194,10 +197,10 @@ class PathPatchingAnalyzer(Analyzer):
         stack = decoder_stack(module)
         mergers = deepstack_mergers(module)
         norm, unembed = get_final_norm(module), get_unembed(module)
-        projs: list[Any] = [out_proj(m) if m is not None else None for m in stack.mixers]
-        if any(p is None for p in projs):
-            raise ValueError(f"{self.name}: some decoder layers have no recognised token mixer "
-                             "with an output projection; their heads could not be frozen.")
+        gap = head_gap(stack)
+        if gap:
+            raise ValueError(f"{self.name}: {gap}.")
+        projs: list[Any] = [out_proj(m) for m in stack.mixers]
         # Everything below is laid out by execution step: one entry per layer execution.
         execution = stack.plan
         n_heads_by_module = [n_heads_of(m, p) for m, p in zip(stack.mixers, projs)]

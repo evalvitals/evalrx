@@ -15,10 +15,14 @@ the call whose step was asked for.
 
 Site ``0`` is the embedding output after the media features were merged in.
 
-A stack whose layers read other state besides the hidden state they are called
-with (Inkling 2: the block states and the previous pass's messages) can be
-captured from but not overwritten: the write would replace part of what the
-layer reads.
+On a stack whose layers read other state besides the hidden state they are
+called with (Inkling 2: the block states, and in a looped block the previous
+pass's messages) the site is all of it, one tensor per position
+(:mod:`.carried`): ``carried=True`` captures that site state instead of the
+hidden state alone, and a write takes such a state and stays written for the
+layers that read the same block states later. On a plain stack the site state
+is the hidden state and ``carried`` changes nothing. A layout of side state
+:mod:`.carried` does not know is captured from but not written to.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Sequence
 
 from evalrx.analyzers._internals.access import DecoderStack, decoder_stack, torch_module
+from evalrx.analyzers._internals.carried import BlockCarry, SiteLayout, carried_state, write_into
 from evalrx.analyzers._internals.sites import StepClock
 
 if TYPE_CHECKING:
@@ -48,12 +53,15 @@ def _check_steps(stack: DecoderStack, steps: Iterable[int], analyzer: str) -> No
             raise ValueError(f"{analyzer}: step {idx} outside [0, {stack.n_steps})")
 
 
-def _refuse_partial_write(stack: DecoderStack, analyzer: str) -> None:
-    if stack.side_state:
-        raise ValueError(
-            f"{analyzer}: this decoder's layers also read {list(stack.side_state)}, so overwriting "
-            "the hidden state a layer is called with replaces only part of what it reads. "
-            "Captures work; residual patches are refused on this architecture.")
+def _carry_for(stack: DecoderStack, analyzer: str, *, needed: bool) -> "BlockCarry | None":
+    """The block-state carry of *stack* when the hooks have to act on whole site states
+    (*needed*: a write, or a ``carried`` capture); ``None`` when the hidden state is the site."""
+    if not needed:
+        return None
+    carry, gap = carried_state(stack)
+    if gap:
+        raise ValueError(f"{analyzer}: {gap}. Captures of the hidden state work; writes are refused.")
+    return carry
 
 
 @contextmanager
@@ -81,6 +89,26 @@ def _step_hooks(stack: DecoderStack, steps: Iterable[int], act: Any) -> Iterator
             handle.remove()
 
 
+@contextmanager
+def _site_hooks(stack: DecoderStack, carry: "BlockCarry | None", steps: Iterable[int], edit: Any,
+                analyzer: str) -> Iterator[None]:
+    """Run ``edit(step, state, layout)`` on the site state entering each of *steps*; it returns
+    ``None`` or the state the step is to read. Without *carry* the site state is the hidden
+    state the layer is called with."""
+    if carry is not None:
+        with carry.session(set(steps), edit).installed():
+            yield
+        return
+
+    def act(step: int, args: Any, kwargs: Any) -> Any:
+        hidden = _hidden_of(args, kwargs, analyzer, step)
+        new = edit(step, hidden, SiteLayout(int(hidden.shape[-1])))
+        return _with_hidden(new, args, kwargs) if new is not None else None
+
+    with _step_hooks(stack, steps, act):
+        yield
+
+
 def _hidden_of(args: Any, kwargs: Any, analyzer: str, step: int) -> Any:
     if args:
         return args[0]
@@ -103,21 +131,30 @@ def residual_hooks(
     capture: "Mapping[int, Sequence[int] | None] | None" = None,
     replace: "Mapping[int, tuple[Sequence[int], Any]] | None" = None,
     keep_grad: bool = False,
+    carried: bool = False,
     analyzer: str = "residual hooks",
 ) -> Iterator[ResidualSession]:
     """Install pre-hooks on decoder layers for the duration of the block.
 
     Args:
-        capture:   ``{step: positions}`` — record ``hidden[0, positions]``
+        capture:   ``{step: positions}`` — record ``state[0, positions]``
                    (``None`` = every position), detached and cloned.
         replace:   ``{step: (positions, values)}`` — overwrite
-                   ``hidden[0, positions]`` with ``values`` (``(n, dim)``).
+                   ``state[0, positions]`` with ``values`` (``(n, width)``).
                    Replacement happens before capture at the same step.
-        keep_grad: record the whole hidden tensor un-detached instead, so a
+        keep_grad: record the whole state tensor un-detached instead, so a
                    caller can ``torch.autograd.grad`` a target with respect to it.
                    Under grad mode a state that does not require grad (frozen
                    weights upstream) is made a leaf that does — nothing upstream
                    needed a gradient, so no path is cut.
+        carried:   capture the site state — the hidden state and whatever else the
+                   layer reads at a position (:mod:`.carried`) — where the default
+                   captures the hidden state. Use it for a state that is written
+                   back. The same thing on a plain stack.
+
+    ``state`` is the hidden state ``(1, seq, dim)`` entering the step; on a
+    block-state stack a written state, and a ``carried`` capture, is the site
+    state ``(1, seq, width)``.
     """
     import torch
 
@@ -126,34 +163,34 @@ def residual_hooks(
     capture = dict(capture or {})
     replace = dict(replace or {})
     _check_steps(stack, (*capture, *replace), analyzer)
-    if replace:
-        _refuse_partial_write(stack, analyzer)
+    carry = _carry_for(stack, analyzer, needed=bool(replace) or (carried and bool(capture)))
     session = ResidualSession()
 
-    def act(idx: int, args: Any, kwargs: Any) -> Any:
-        hidden = _hidden_of(args, kwargs, analyzer, idx)
-        if hidden.dim() != 3 or hidden.shape[0] != 1:
+    def edit(idx: int, state: Any, layout: SiteLayout) -> Any:
+        if state.dim() != 3 or state.shape[0] != 1:
             raise RuntimeError(f"{analyzer}: expected a (1, seq, dim) hidden state, got "
-                               f"{tuple(hidden.shape)}")
+                               f"{tuple(state.shape)}")
         changed = False
         if idx in replace:
             positions, values = replace[idx]
-            hidden = hidden.clone()
-            hidden[0, list(positions)] = values.to(device=hidden.device, dtype=hidden.dtype)
+            state = state.clone()
+            write_into(state, (0, list(positions)), values, layout, analyzer, idx)
             changed = True
         if idx in capture:
             if keep_grad:
-                if torch.is_grad_enabled() and not hidden.requires_grad:
-                    hidden = hidden.detach().requires_grad_(True)
-                    changed = True
-                session.captured[idx] = hidden
+                if torch.is_grad_enabled() and not state.requires_grad:
+                    state = state.detach().requires_grad_(True)
+                # the step reads the recorded tensor itself (a site state is assembled from its
+                # parts, so the parts the layer was called with are not the recorded tensor)
+                changed = True
+                session.captured[idx] = state
             else:
                 keep = capture[idx]
-                sel = hidden[0] if keep is None else hidden[0, list(keep)]
+                sel = state[0] if keep is None else state[0, list(keep)]
                 session.captured[idx] = sel.detach().clone()
-        return _with_hidden(hidden, args, kwargs) if changed else None
+        return state if changed else None
 
-    with _step_hooks(stack, set(capture) | set(replace), act):
+    with _site_hooks(stack, carry, set(capture) | set(replace), edit, analyzer):
         yield session
 
 
@@ -164,25 +201,26 @@ def batched_patch(
     *,
     analyzer: str = "batched patch",
 ) -> Iterator[None]:
-    """Overwrite single residual vectors in a BATCHED forward, row by row.
+    """Overwrite single site states in a BATCHED forward, row by row.
 
     ``patches[step] = [(row, position, vector), ...]`` writes ``vector``
-    (``(dim,)``) over ``hidden[row, position]`` entering the layer execution
-    ``step`` — one forward can then carry a different patch (step, source) per row.
+    (``(width,)``: the hidden state, or on a block-state stack the site state)
+    over ``state[row, position]`` entering the layer execution ``step`` — one
+    forward can then carry a different patch (step, source) per row.
     """
     module = torch_module(model, analyzer)
     stack = decoder_stack(module)
     _check_steps(stack, patches, analyzer)
-    if any(patches.values()):
-        _refuse_partial_write(stack, analyzer)
+    steps = [idx for idx in sorted(patches) if patches[idx]]
+    carry = _carry_for(stack, analyzer, needed=bool(steps))
 
-    def act(idx: int, args: Any, kwargs: Any) -> Any:
-        hidden = _hidden_of(args, kwargs, analyzer, idx).clone()
+    def edit(idx: int, state: Any, layout: SiteLayout) -> Any:
+        state = state.clone()
         for row, position, vector in patches[idx]:
-            hidden[row, position] = vector.to(device=hidden.device, dtype=hidden.dtype)
-        return _with_hidden(hidden, args, kwargs)
+            write_into(state, (row, position), vector, layout, analyzer, idx)
+        return state
 
-    with _step_hooks(stack, [idx for idx in sorted(patches) if patches[idx]], act):
+    with _site_hooks(stack, carry, steps, edit, analyzer):
         yield
 
 

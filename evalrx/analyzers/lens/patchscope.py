@@ -35,6 +35,14 @@ depend on the case): patching the placeholder with its own residual must leave
 its logits unchanged, else :class:`~evalrx.analyzers._internals.attn_tap.FidelityError`.
 The verdict is reported as ``patch_fidelity``.
 
+On a stack whose layers read block states besides their hidden state (Inkling
+2) what is carried over is the position's whole site state
+(:mod:`~evalrx.analyzers._internals.carried`): the hidden state, the block
+states, and in a pass after the first what the previous pass left for its
+messages. A readout inside a pass before the last then reaches the output
+through the messages only, because each later pass starts again from the
+decoding prompt's own state before the loop.
+
 References:
 - Patchscopes: A Unifying Framework for Inspecting Hidden Representations of
   Language Models — Ghandeharioun et al., ICML 2024 — arXiv:2401.06102
@@ -174,7 +182,8 @@ class PatchscopeAnalyzer(Analyzer):
         # The patch itself must be inert: writing the target's own residual back.
         check_layer = layers[len(layers) // 2]
         with torch.no_grad():
-            with residual_hooks(model, capture={check_layer: [placeholder]}, analyzer=self.name) as own:
+            with residual_hooks(model, capture={check_layer: [placeholder]}, carried=True,
+                                analyzer=self.name) as own:
                 plain = module(input_ids=torch.tensor([prompt_ids], device=device)).logits[0, placeholder].float()
             patched = decode([(check_layer, own.captured[check_layer][0])])[0]
         patch_diff = float((patched - plain).abs().max())
@@ -198,7 +207,7 @@ class PatchscopeAnalyzer(Analyzer):
         skipped: Counter = Counter()
         for case in cases.stratified_head(self.max_cases):
             with torch.no_grad(), residual_hooks(model, capture=dict.fromkeys(set(layers) | set(media_at)),
-                                                 analyzer=self.name) as res:
+                                                 carried=True, analyzer=self.name) as res:
                 trace = model.forward(case.inputs, capture={Capability.LOGITS}, spec=spec)
             last = trace.seq_len - 1
             _, media = media_positions(trace) if media_at else (None, [])
@@ -216,7 +225,7 @@ class PatchscopeAnalyzer(Analyzer):
             final_forms = set(answer_variants(tokenizer, decode_word(tokenizer, final_top))) | {final_top}
             del trace
 
-            states = res.captured  # layer -> (seq, dim)
+            states = res.captured  # step -> (seq, width of the site state)
             readout = torch.softmax(decode([(layer, states[layer][last]) for layer in layers]), -1)
             p_target = readout[:, forms].sum(-1).tolist()
             top1 = readout.argmax(-1).tolist()

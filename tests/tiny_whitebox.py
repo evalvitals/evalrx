@@ -28,7 +28,12 @@ A looped stack:
   see :data:`HAS_INKLING_LOOP`): 6 layer modules, layers 2 and 3 looped 3 times
   (10 layer executions), 1 to 5 passes. Every layer is a mixture of experts
   (8 experts, 2 per token) and reads block states and messages besides its
-  hidden state, so residual patches are refused on it.
+  hidden state (``_internals/carried.py``). One block boundary per pass, so a
+  pass leaves the next one its last hidden state only.
+* ``"inkling2_loop_deep"`` (:data:`INKLING_DEEP`) — the same with 8 layer
+  modules and layers 2 to 5 looped: two block boundaries per pass, so a pass
+  also leaves the next one a block state. Not in :data:`LOOPED_FAMILIES`; the
+  tests of the block-state carry ask for it by name.
 
 Mixture-of-experts stacks (:data:`MOE_FAMILIES`): ``"inkling2_loop"`` and
 ``"qwen3_moe"`` (a plain Qwen3-MoE text model, 8 experts, 2 per token). Their
@@ -79,7 +84,14 @@ DORY_LOOP = LoopSpec(passes_attr="n_recurrent_loops", choices=(1, 2, 3, 4), star
 #: The tiny Inkling 2 loop's (the text model's own config, so no ``text_config.`` prefix).
 INKLING_LOOP = LoopSpec(passes_attr="loop_num_passes", choices=(1, 2, 3, 4, 5), start_attr="loop_layer_index_start",
                         end_attr="loop_layer_index_end")
-LOOPS = {"dory": DORY_LOOP, "inkling2_loop": INKLING_LOOP}
+#: A second tiny Inkling 2 loop whose looped block spans two block boundaries.
+INKLING_DEEP = "inkling2_loop_deep"
+LOOPS = {"dory": DORY_LOOP, "inkling2_loop": INKLING_LOOP, INKLING_DEEP: INKLING_LOOP}
+
+
+def _family(family: str) -> str:
+    """The family whose traits (looped, MoE, text-only) a variant shares."""
+    return "inkling2_loop" if family == INKLING_DEEP else family
 
 # These models are tiny; on a many-core box torch's default one-thread-per-core
 # turns every matmul into scheduling contention (minutes instead of seconds).
@@ -140,13 +152,14 @@ def _build(family: str) -> Any:
         module.config._attn_implementation = "eager"
         mark_looped(module, DORY_LOOP)
         return module
-    elif family == "inkling2_loop":
+    elif family in ("inkling2_loop", INKLING_DEEP):
+        n_layers, loop_end = (8, 6) if family == INKLING_DEEP else (6, 4)
         cfg = transformers.Inkling2LoopTextConfig(
-            vocab_size=VOCAB, unpadded_vocab_size=VOCAB, hidden_size=32, num_hidden_layers=6,
+            vocab_size=VOCAB, unpadded_vocab_size=VOCAB, hidden_size=32, num_hidden_layers=n_layers,
             num_attention_heads=4, num_key_value_heads=2, head_dim=8, swa_num_attention_heads=4,
             swa_num_key_value_heads=2, swa_head_dim=8, sliding_window_size=64, d_rel=4, rel_extent=64,
             max_position_embeddings=512, moe_intermediate_size=16, n_routed_experts=8, num_experts_per_tok=2,
-            n_layers_per_attn_res_block=2, loop_layer_index_start=2, loop_layer_index_end=4, loop_num_passes=3,
+            n_layers_per_attn_res_block=2, loop_layer_index_start=2, loop_layer_index_end=loop_end, loop_num_passes=3,
             loop_gate_rank=4, pad_token_id=0, bos_token_id=1, eos_token_id=2)
         module = transformers.Inkling2LoopForCausalLM(cfg).eval()
         # The default init leaves some of the loop's gates at zero, so a later pass would
@@ -195,9 +208,9 @@ class TinyVLM(Model):
                 Capability.HIDDEN_STATES}
         if gradients:
             caps.add(Capability.GRADIENTS)
-        if family in LOOPED_FAMILIES:
+        if _family(family) in LOOPED_FAMILIES:
             caps.add(Capability.LOOP_PASSES)
-        if family in MOE_FAMILIES:
+        if _family(family) in MOE_FAMILIES:
             caps.add(Capability.ROUTING)
         self.capabilities = frozenset(caps)
         self.modalities = frozenset({"text", "image"})
@@ -205,7 +218,8 @@ class TinyVLM(Model):
             attn_semantics = AttnSemantics.HYBRID_SPARSE  # what the real specs declare
         self.family = family
         self.spec = SimpleNamespace(key=f"tiny-{family}", attn_semantics=attn_semantics,
-                                    module_paths=SimpleNamespace(router="mlp.gate" if family in MOE_FAMILIES else None))
+                                    module_paths=SimpleNamespace(
+                                        router="mlp.gate" if _family(family) in MOE_FAMILIES else None))
         self._hf = (_build(family), CharTokenizer())
         self.n_forwards = 0
 
@@ -218,10 +232,10 @@ class TinyVLM(Model):
 
     # -- the pass count of a looped family (what hf_local offers on a LoopSpec) --
     def loop_choices(self) -> tuple:
-        return LOOPS[self.family].choices if self.family in LOOPED_FAMILIES else ()
+        return LOOPS[self.family].choices if _family(self.family) in LOOPED_FAMILIES else ()
 
     def loop_passes(self) -> "int | None":
-        if self.family not in LOOPED_FAMILIES:
+        if _family(self.family) not in LOOPED_FAMILIES:
             return None
         return getattr(self._hf[0].config, LOOPS[self.family].passes_attr)
 
@@ -257,7 +271,7 @@ class TinyVLM(Model):
         if image is not None:
             n_img = TOKENS_SIDE * TOKENS_SIDE
             ids = [1, 2, VSTART] + [IMAGE_TOKEN] * n_img + [VEND] + text_ids
-            if self.family not in TEXT_ONLY_FAMILIES:
+            if _family(self.family) not in TEXT_ONLY_FAMILIES:
                 enc["pixel_values"] = _pixel_values(image)
                 enc["image_grid_thw"] = torch.tensor([[1, GRID, GRID]])
             image_pos = list(range(3, 3 + n_img))
@@ -281,7 +295,7 @@ class TinyVLM(Model):
                            text_pos=[i for i in range(len(ids)) if i not in img_set],
                            grids=grids, patches=patches, image_token_id=IMAGE_TOKEN)
         extras: dict = {"attn_semantics": self.spec.attn_semantics.value}
-        if self.family in LOOPED_FAMILIES:
+        if _family(self.family) in LOOPED_FAMILIES:
             extras["execution"] = execution_plan(module, len(module.model.layers)).describe()
         if image_pos:
             extras["image_token_mask"] = torch.tensor(ids) == IMAGE_TOKEN

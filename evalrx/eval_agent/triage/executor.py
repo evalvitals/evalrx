@@ -5,8 +5,9 @@ generates: the analyzer runs once on exactly the planned cases, and the
 outcome is typed instead of swallowed —
 
 * ``unsupported`` — a required capability or media slot is missing, or the model's
-  architecture rules the analysis out (a looped stack it does not address, layers with
-  side state for a residual patch, attention the tap cannot act on); checked before
+  architecture rules the analysis out (a looped stack it does not address, layers whose
+  side state a residual patch cannot carry, attention the tap cannot act on, heads that cannot
+  be told apart); checked before
   anything runs, so no model call is spent;
 * ``unfaithful`` — the edit mechanism's own self-check failed
   (:class:`~evalrx.analyzers._internals.attn_tap.FidelityError`);
@@ -65,10 +66,15 @@ def _stack(model: Any) -> Any:
         return None
 
 
-def _side_state(model: Any) -> "tuple[str, ...]":
-    """State a decoder layer of *model* reads besides its hidden-state argument."""
+def _residual_write_gap(model: Any) -> "str | None":
+    """Why a residual write cannot be complete on *model*'s decoder: its layers read state
+    besides their hidden state that the residual hooks do not know how to carry."""
     stack = _stack(model)
-    return stack.side_state if stack is not None else ()
+    if stack is None:
+        return None
+    from evalrx.analyzers._internals.carried import carried_state
+
+    return carried_state(stack)[1]
 
 
 def _attention_gap(analyzer: "Analyzer", model: Any) -> "str | None":
@@ -95,14 +101,21 @@ def gate(analyzer: "Analyzer", model: Any, cases: "CaseBatch") -> "str | None":
     if gap:
         return gap
     if getattr(analyzer, "writes_residual", False):
-        side = _side_state(model)
-        if side:
-            return (f"the decoder's layers also read {list(side)}: a residual patch would replace "
-                    "only part of what a layer reads")
+        gap = _residual_write_gap(model)
+        if gap:
+            return gap
     if getattr(analyzer, "taps_attention", False):
         gap = _attention_gap(analyzer, model)
         if gap:
             return gap
+    if getattr(analyzer, "splits_heads", False):
+        stack = _stack(model)
+        if stack is not None:
+            from evalrx.analyzers._internals.heads import head_gap
+
+            gap = head_gap(stack)
+            if gap:
+                return gap
     slots = set(getattr(analyzer, "requires_modalities", ()) or ())
     if slots and not any(getattr(c.inputs, s, None) is not None for c in cases for s in slots):
         return f"no planned case fills a {sorted(slots)} slot"

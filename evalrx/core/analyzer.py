@@ -190,10 +190,12 @@ class Analyzer(ABC):
     #: there (not because nobody moved it): the reason, reported in place of the generic one.
     looped_stack_reason: str = ""
     #: True when the analysis overwrites the residual stream entering a layer. On an
-    #: architecture whose layers read other state besides that hidden state (Inkling 2:
-    #: block states, the previous pass's messages) such a write replaces part of what the
-    #: layer reads and is refused (``analyzers/_internals/residual.py``); a host that
-    #: knows this beforehand reports the analysis as not runnable instead of failed.
+    #: architecture whose layers read other state besides that hidden state, the write has
+    #: to carry that state too. The residual hooks do so for the Inkling 2 layout (block
+    #: states, the previous pass's messages: ``analyzers/_internals/carried.py``) and
+    #: refuse a layout they do not know, where the write would replace part of what the
+    #: layer reads; a host that knows this beforehand reports the analysis as not runnable
+    #: instead of failed.
     writes_residual: bool = False
     #: True when the analysis edits or differentiates the decoder's attention weights
     #: through the attention tap (``analyzers/_internals/attn_tap.py``). That needs a
@@ -202,6 +204,11 @@ class Analyzer(ABC):
     #: (``check_editable_attention``). A host that knows this beforehand reports the
     #: analysis as not runnable instead of failed.
     taps_attention: bool = False
+    #: True when the analysis reads or replaces single heads at each token mixer's output
+    #: projection (``analyzers/_internals/heads.py``). On a decoder with a mixer whose
+    #: output projection is not recognised the analysis refuses (``head_gap``); a host
+    #: that knows this beforehand reports it as not runnable instead of failed.
+    splits_heads: bool = False
     #: ``metric name -> what it measures, in one plain sentence``.
     #:
     #: The analyzer is the only thing that knows what its own numbers mean, and

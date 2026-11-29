@@ -71,6 +71,8 @@ class HeadAttributionAnalyzer(Analyzer):
     )
     requires = frozenset({Capability.HIDDEN_STATES, Capability.LOGITS})
     applies_to_modalities = frozenset({"text", "image"})
+    #: the margin is split over single heads
+    splits_heads = True
     looped_stack_reason = (
         "direct logit attribution splits the answer margin into the heads' writes, which needs a "
         "residual stream that is the sum of those writes; a model that loops over a block of its "
@@ -101,6 +103,7 @@ class HeadAttributionAnalyzer(Analyzer):
         from evalrx.analyzers._internals.access import decoder_stack, torch_module
         from evalrx.analyzers._internals.heads import (
             head_capture,
+            head_gap,
             n_heads_of,
             out_proj,
             readout_direction,
@@ -112,10 +115,10 @@ class HeadAttributionAnalyzer(Analyzer):
         stack = decoder_stack(module)
         norm = get_final_norm(module)
         unembed = get_unembed(module)
-        projs: list[Any] = [out_proj(m) if m is not None else None for m in stack.mixers]
-        if any(p is None for p in projs):
-            raise ValueError(f"{self.name}: some decoder layers have no recognised token mixer "
-                             "with an output projection; head attribution would miss them.")
+        gap = head_gap(stack)
+        if gap:
+            raise ValueError(f"{self.name}: {gap}; head attribution would miss them.")
+        projs: list[Any] = [out_proj(m) for m in stack.mixers]
         n_heads = [n_heads_of(m, p) for m, p in zip(stack.mixers, projs)]
         n_layers = stack.n_layers
         linear_layers = [i for i, kind in enumerate(stack.kinds) if kind == "linear"]

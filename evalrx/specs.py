@@ -831,9 +831,12 @@ for _key, _repo, _choices, _note in (
             "over the block states (earlier block-boundary states), and from the second pass "
             "on a looped layer also gets messages from the previous pass. Residual captures "
             "read the hidden-state argument at each of the 24 / 36 / 48 / 60 / 72 execution "
-            "steps (1 to 5 passes); residual patches are refused, since they would replace only "
-            "part of what the layer reads. Each later pass restarts from the state before the "
-            "looped block, so the state entering layer 6 in pass 2 is not layer 17's output",
+            "steps (1 to 5 passes). A residual patch writes the position's whole site state "
+            "(hidden state, block states, and from the second pass on what the previous pass "
+            "left for the messages) and the written block states are carried to the layers "
+            "that read them later. Each later pass restarts from the state before the looped "
+            "block, so the state entering layer 6 in pass 2 is not layer 17's output, and a "
+            "patch inside a pass before the last reaches the output through the messages only",
             "padded batches on hf_local are checked against single inputs on "
             "TML-d24-varloop-research (float32, greedy, at 1, 3 and 5 passes; 12 text prompts, "
             "4 images of one size, 4 of different sizes): the same text on every input, "

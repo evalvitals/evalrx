@@ -24,13 +24,13 @@ model, not by a black-box / white-box label.
 | [Attention](#attention) | `attention/` | 4 | 0 |
 | [Attribution](#attribution) | `attribution/` | 2 | 0 |
 | [Lens](#lens) | `lens/` | 7 | 0 |
-| [Patching](#patching) | `patching/` | 6 | 0 |
+| [Patching](#patching) | `patching/` | 7 | 0 |
 | [Geometry](#geometry) | `geometry/` | 2 | 0 |
 | [Weights](#weights) | `weights/` | 3 | 0 |
 | [Routing](#routing) | `routing/` | 1 | 0 |
 | [Reasoning](#reasoning) | `reasoning/` | 7 | 0 |
 | [Agent](#agent) | `agent/` | 7 | 0 |
-| **Total** | | **60** | **2** |
+| **Total** | | **61** | **2** |
 <!-- END GENERATED -->
 
 How to read the columns:
@@ -207,6 +207,33 @@ temperature while keeping each row's total media weight (`scope="within"`): the
 model looks at the image as much as before, only more sharply or more broadly —
 FOCUS, where `attention_sensitivity` changes the AMOUNT. Softmax layers only.
 
+`pass_patching` is for a looped model (`LOOP_PASSES`). `loop_contrast` and
+`pass_lens` show that the answer moves with the pass count; this asks which
+positions carry that difference. The donor is the same input at another pass
+count (one fewer by default). The state entering the donor's last pass is
+written into the run's own last pass for the answer position, the media tokens
+and the other prompt tokens in turn, and each group's share of the margin
+difference is reported. With every position written the run computes what the
+donor computed, which the analyzer checks on every case (`patch_fidelity`).
+
+**What a residual write replaces.** The site of `causal_trace`, `patchscope`,
+`attribution_patching` and `pass_patching` is the state entering a layer
+execution. On most decoders that is the hidden state. An Inkling 2 layer also
+reads block states (the hidden states that entered earlier block-boundary
+layers) and, from the second pass on, messages from the previous pass, and the
+model keeps the block states in its own loop. There a write carries the
+position's whole site state — hidden state, block states, and what the previous
+pass left for the messages — and the written block states are handed to every
+later layer that reads them (`_internals/carried.py`). Checked against the
+model: writing a run's own state back changes nothing at any step; a write at
+the embedding output equals the model run on those embeddings; with every
+position in another run's state, the rest of the forward is that run's. As on
+Dory, a later pass starts again from the receiving run's state before the loop,
+so a write inside a pass before the last reaches the output through the
+messages only. A layout of side state the hooks do not know is refused.
+`path_patching` does not run on Inkling 2: its attention has no output
+projection that splits into heads.
+
 <!-- BEGIN GENERATED: analyzers/patching -->
 | Analyzer | Key | Requires | Modality | Paper | Status |
 |---|---|---|---|---|---|
@@ -216,6 +243,7 @@ FOCUS, where `attention_sensitivity` changes the AMOUNT. Softmax layers only.
 | Attribution patching | `attribution_patching` | `GRADIENTS` + `HIDDEN_STATES` + `LOGITS` | **image** + **audio** + **video** | [Syed et al. 2023](https://arxiv.org/abs/2310.10348); [Kramár et al. 2024 (AtP*)](https://arxiv.org/abs/2403.00745); [Hanna et al. 2024 (EAP-IG)](https://arxiv.org/abs/2403.17806) | ✓ |
 | Path patching | `path_patching` | `HIDDEN_STATES` + `LOGITS` | **image** + **audio** + **video** | [Wang et al. 2023 (IOI)](https://arxiv.org/abs/2211.00593) | ✓ |
 | Attention temperature | `attention_temperature` | `ATTENTION` + `LOGITS` | **image** + **audio** + **video** | — (an intervention; cf. [Liu et al. 2024 (PAI)](https://arxiv.org/abs/2407.21771)) | ✓ |
+| Pass patching (looped models) | `pass_patching` | `HIDDEN_STATES` + `LOGITS` + `LOOP_PASSES` | text + image + audio + video | — | ✓ |
 <!-- END GENERATED -->
 
 ### Geometry
