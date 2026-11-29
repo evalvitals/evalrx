@@ -6,6 +6,25 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed — `exact_or_numeric` reads a number with its unit as the number
+
+Against a gold that is a number, an answer that is one number followed by its unit is
+now read as that number: `Answer: 5 pounds`, `$2 per hour`, `13 years.`,
+`4.3 billion British pounds`, and a number closed by a period (`Answer: 5.`). Before,
+all of these were FAIL labels. The task's numeric tolerance applies as before. Not read
+as a quantity: a second number (`57 and 58`, `3 out of 4`), text before the number
+(`about 5`), or a word that joins two quantities (`2 and a half hours`, `5 or more`).
+The unit is not converted or checked, since the gold names none; a gold that is text is
+matched as text. `answer_key` reads the same number, so `5 pounds` and `5` are one
+answer for the triage checks.
+
+Measured on saved outputs (greedy): Dory 1.0 4B on 128 GSM8K questions had 13 / 11 / 13
+such FAIL labels at 1 / 2 / 4 loops (accuracy 0.734 / 0.820 / 0.812 before, 0.836 /
+0.906 / 0.914 after); TML-d24-varloop on 96 ChartQA questions had 8 / 9 / 12 at 1 / 3 /
+5 passes (0.573 / 0.625 / 0.625 before, 0.656 / 0.719 / 0.750 after). No PASS label
+changed. Labels of other models on `exact_or_numeric` tasks change the same way when
+Stage 0 is run again; saved baselines keep the labels they were written with.
+
 ### Added — looped transformers: three specs, the pass count as a run setting, a pass-count contrast
 
 A looped transformer runs one block of its layers several times per token and reads the

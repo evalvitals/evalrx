@@ -2,7 +2,9 @@
 
 ``exact_or_numeric`` is the ChartQA/Spatial457 rule from
 ``examples/m1_m5/vlm_benchmark_common.py`` (label-blind final-answer
-extraction, normalisation, relaxed numeric tolerance);
+extraction, normalisation, relaxed numeric tolerance). Against a numeric gold a
+number with its unit after it is read as the number (``5 pounds``, ``$2 per
+hour``, ``13 years.``): :func:`_quantity`;
 ``multiple_choice_letter`` and ``yes_no`` are the MMAU / AudioCaps parsers from
 the ``m1_m5`` audio examples. ``llm_graded`` delegates to the dataset's own
 grader (see ``tasks/llm/specs.py``);
@@ -47,6 +49,35 @@ def _number(value: Any) -> float | None:
         return None
 
 
+#: A number with its unit after it, in :func:`normalize_answer`'s form (``1,200 dollars`` arrives
+#: as ``1 200 dollars``): one number, then words without a digit, then at most a closing period.
+_QUANTITY = re.compile(r"(?P<number>[-+]?(?:\d{1,3}(?: \d{3})+|\d+)(?:\.\d+)?)%?"
+                       r"(?P<unit>(?: [^\W\d_][^\s\d]*)*)\.?")
+#: Words that join two quantities (``2 and a half hours``, ``5 or more``): not a unit.
+_JOINS = frozenset({"and", "or", "plus", "minus", "point"})
+
+
+def _quantity(value: Any) -> float | None:
+    """The number of an answer that is one number followed by its unit: ``5 pounds`` -> 5,
+    ``2 per hour`` -> 2, ``13 years.`` -> 13, ``5.`` -> 5. ``None`` for anything else: a second
+    number (``57 and 58``, ``3 out of 4``), text before the number (``about 5``), or a word
+    that joins two quantities. The unit is not converted or checked, the gold names none.
+
+    Measured before this rule (2026-11-29, greedy): 12 of 23 FAIL labels of Dory 1.0 4B on 128
+    GSM8K questions were the gold number with a unit (``Answer: 5 pounds``), 9 of 36 of
+    TML-d24-varloop on 96 ChartQA questions (``13 years``)."""
+    match = _QUANTITY.fullmatch(normalize_answer(value))
+    if not match or _JOINS & set(match.group("unit").split()):
+        return None
+    return float(match.group("number").replace(" ", ""))
+
+
+def _answer_number(value: Any) -> float | None:
+    """The number an answer states: a bare number, else a number with its unit."""
+    number = _number(value)
+    return number if number is not None else _quantity(value)
+
+
 def extract_final_answer(raw: str) -> str:
     """Label-blind final-answer extraction: the last ``Answer:``-tagged span,
     else the last non-empty line. Candidates may reason before answering."""
@@ -78,7 +109,8 @@ def answer_matches(observed: str, expected: Any, *, numeric_tolerance: float) ->
         target = _ALIASES.get(target, target)
         if candidate == target:
             return True
-        candidate_number, target_number = _number(candidate), _number(target)
+        target_number = _number(target)           # a unit counts only against a gold that is a number
+        candidate_number = _answer_number(candidate) if target_number is not None else None
         if candidate_number is None or target_number is None:
             continue
         if _within(candidate_number, target_number, numeric_tolerance):
@@ -186,7 +218,9 @@ def answer_key(kind: str, output: str, *, choices: list | None = None) -> "str |
     Two outputs with the same key give the same answer, so a triage check can tell
     whether an answer moved across samples or rewordings without grading either.
     ``""`` means the output commits to no readable answer; ``None`` means the
-    task kind has no categorical answer to compare.
+    task kind has no categorical answer to compare. An ``exact_or_numeric`` key drops a
+    unit as the grader does against a numeric gold, so on a task whose golds are text
+    two answers that differ only in the unit (``2 pm`` / ``2 am``) share a key.
     """
     text = str(output if output is not None else "")
     if kind in _UNKEYED:
@@ -202,7 +236,7 @@ def answer_key(kind: str, output: str, *, choices: list | None = None) -> "str |
             return ""
         candidate = normalize_answer(extract_final_answer(text))
         candidate = _ALIASES.get(candidate, candidate)
-        number = _number(candidate)
+        number = _answer_number(candidate)        # "5 pounds" and "5" are one answer, as for the grader
         return f"{number:g}" if number is not None else candidate
     raise ValueError(f"unknown task kind {kind!r}")
 
