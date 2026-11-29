@@ -1,27 +1,49 @@
+<div align="center">
+
 # EvalRX
 
-**Turn evaluation logs into verified failure diagnoses.**
+### See why your model fails — and verify what fixes it.
 
-EvalRX is for researchers and evaluation engineers who have case-level results and want to know why a model fails. It explores candidate patterns, proposes falsifiable hypotheses, and re-tests them on held-out rows. Optional repair workflows test fixes against the unchanged model.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/figures/model-health-teaser-dark.svg">
+  <img src="docs/assets/figures/model-health-teaser.svg" alt="A model-health signal enters a loop that probes, explains, verifies, and repairs the model." width="720">
+</picture>
 
-[Quickstart](docs/getting_started.md) · [Documentation](https://evalvitals.github.io/evalrx/overview/) · [Demo report](https://evalvitals.github.io/evalrx/demo/) · [Paper](https://arxiv.org/pdf/2610.25767)
+[Quickstart](docs/getting_started.md) · [Live demo](https://evalvitals.github.io/evalrx/demo/) · [Documentation](https://evalvitals.github.io/evalrx/overview/) · [Paper](https://arxiv.org/pdf/2610.25767)
+
+</div>
+
+EvalRX turns case-level evaluation results into verified failure diagnoses. It finds candidate patterns, tests hypotheses on held-out data, and can validate repairs against the unchanged model.
+
+## See a real run
+
+<div align="center">
+
+[![A real EvalRX run: probing through repair on Gemma-4-E2B and MMAU](https://raw.githubusercontent.com/evalvitals/evalvitals-pages/main/docs/assets/videos/evalrx-final.gif)](https://evalvitals.github.io/evalrx/demo/)
+
+**256 cases → 162 failures → 25 repaired, 0 broken.**<br>
+A real 20-minute run, replayed in 81 seconds.
+
+[Browse the reports](https://evalvitals.github.io/evalrx/demo/) · [Watch the full video](https://github.com/evalvitals/evalvitals-pages/blob/main/docs/assets/videos/final.mp4)
+
+</div>
 
 ## Run the demo
 
-You need Python 3.11+ and an installed, authenticated coding-agent CLI. The demo needs no subject model, model weights, or GPU.
+You need Python 3.11+ and an installed, authenticated coding-agent CLI. No subject model, model weights, or GPU are needed.
 
 ```bash
 pip install evalrx
 evalrx demo --backend codex --serve-report
 ```
 
-Replace `codex` with `claude_code`, `opencode`, `gemini_cli`, `kimi_cli`, or `antigravity` if needed. The CLI provider may charge for its model usage.
+Replace `codex` with `claude_code`, `opencode`, `gemini_cli`, `kimi_cli`, or `antigravity` if needed. The CLI provider may charge for model usage.
 
-The demo analyzes 120 real VLM evaluation rows, reserves 40% for held-out confirmation, and writes `evalrx_demo_output/report.html`. See [what the demo contains and how to read it](docs/getting_started.md#read-the-result).
+The demo analyzes 120 real VLM evaluation rows, reserves 40% for held-out confirmation, and writes `evalrx_demo_output/report.html`. [How to read the report →](docs/getting_started.md#read-the-result)
 
 ## Use your own results
 
-Provide a JSON/JSONL file or directory with one flat record per evaluated case. Field names are flexible; include an outcome and any case-level signals you want to investigate.
+Provide JSON or JSONL with one flat record per evaluated case. Include an outcome and any signals you want to investigate; field names are flexible.
 
 ```jsonl
 {"case_id":"case-001","item_id":"item-001","prediction":"yes","expected":"no","outcome":"FAIL","category":"negation"}
@@ -38,30 +60,40 @@ evalrx explore ./results.jsonl \
   --serve-report
 ```
 
-Use `--group-col` when several rows come from the same underlying item; omit it when rows are independent. Add `-q "Your analysis question"` to focus the investigation. See the [input guide](docs/getting_started.md#use-your-own-results).
+Use `--group-col` when several rows come from the same underlying item; omit it when rows are independent. Add `-q "Your analysis question"` to focus the investigation. [Input guide →](docs/getting_started.md#use-your-own-results)
 
 ## What you get
 
-- **Observations and candidate signals** found by agent-written analysis code.
-- **Hypotheses** that can be falsified, not just narrative explanations.
-- **Held-out verdicts** from rows the exploration never used.
+- **Candidate failure patterns** found by agent-written analysis code.
+- **Falsifiable hypotheses**, not just narrative explanations.
+- **Held-out verdicts** from rows the analysis never used.
 - **An auditable report** with records, figures, tables, and the code that ran.
 
 A proposed hypothesis is not automatically a verified finding. An inconclusive result is valid and preferable to an unsupported repair.
 
+## How the full loop works
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/figures/loop-diagram-dark.svg">
+  <img src="docs/assets/figures/loop-diagram.svg" alt="Probe, Explore, and Diagnose feed held-out Verify. Supported mechanisms reach Repair; only fixes that beat the baseline are accepted." width="900">
+</picture>
+</div>
+
+**Probe → Explore → Verify → Repair → Re-test.** A rejected hypothesis returns to probing. A repair is accepted only when it beats the unchanged baseline on held-out cases; you control the maximum repair level.
+
+[Full-loop guide](docs/quickstart.md#diagnosis-loop) · [Intervention guide](docs/intervention.md)
+
 ## Go further
 
-- [Full diagnosis and repair loop](docs/quickstart.md#diagnosis-loop): probe a model, verify a mechanism, and test repairs.
-- [Intervention guide](docs/intervention.md): prompt, inference, internals, and weight-space repairs.
-- [Analyzer library](docs/analyzers.md) and [Python API examples](docs/quickstart.md#bring-your-own-model).
-- [Benchmark models and datasets](examples/benchmark/README.md).
-- [CLI reference](docs/cli.md) and [installation extras](pyproject.toml).
+- [Analyzer library](docs/analyzers.md) and [Python API examples](docs/quickstart.md#bring-your-own-model)
+- [Benchmark models and datasets](examples/benchmark/README.md)
+- [CLI reference](docs/cli.md) and [installation extras](pyproject.toml)
+- [More examples](examples/README.md) and [roadmap](docs/roadmap.md)
 
 ## Project status
 
-EvalRX is an early-stage research toolkit. Interfaces may change, and some advanced examples require model weights, a GPU, or an external coding-agent CLI.
-
-Bug reports, reproducible failure cases, analyzer contributions, and evaluation integrations are welcome. See the [roadmap](docs/roadmap.md).
+EvalRX is an early-stage research toolkit. Interfaces may change, and some advanced examples require model weights, a GPU, or an external coding-agent CLI. Bug reports, reproducible failure cases, and contributions are welcome.
 
 ## License
 
