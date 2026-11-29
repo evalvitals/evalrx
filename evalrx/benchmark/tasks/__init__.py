@@ -16,12 +16,15 @@ from . import (
     spatial457,
 )
 from .base import (  # noqa: F401
+    REASON_FIRST,
+    REASON_FIRST_TOKENS,
     Task,
     answer_key,
     build_cases,
     label_case,
     load_rows,
     manifest_path,
+    reason_first,
     same_answer,
     score_case,
     val_manifest_path,

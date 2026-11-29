@@ -96,6 +96,13 @@ class SelfConsistencyAnalyzer(Analyzer):
                        gets the same samples whatever batch it is in and in every
                        rerun; ``None`` = the global random state as it stands. A model
                        that samples on the provider's side (an API) is not affected.
+        batched:       draw the case's ``n`` samples in one ``generate_batch`` call
+                       instead of ``n`` ``generate`` calls. For long outputs: a batch
+                       costs about what its longest sample costs, not the sum. Under
+                       a seed the samples are then the same in every rerun only while
+                       the backend splits the batch the same way (its batch size, and
+                       a split after an out-of-memory error), and they are other
+                       draws than the unbatched ones. Off by default.
 
     ``answer_fn`` is what makes this usable on a reasoning model. Without it the
     comparison is over the whole generation, and two samples of a 3,000-token
@@ -125,6 +132,7 @@ class SelfConsistencyAnalyzer(Analyzer):
     gen_kwargs: dict[str, Any]
     semantic: bool
     seed: 'int | None'
+    batched: bool
 
     def __init__(
         self,
@@ -134,8 +142,9 @@ class SelfConsistencyAnalyzer(Analyzer):
         entailment_fn: Optional[Callable[[str, str], bool]] = None,
         answer_fn: Optional[Callable[[str], str]] = None,
         seed: Optional[int] = 0,
+        batched: bool = False,
     ) -> None:
-        super().__init__(n=n, gen_kwargs=gen_kwargs or {}, semantic=semantic, seed=seed)
+        super().__init__(n=n, gen_kwargs=gen_kwargs or {}, semantic=semantic, seed=seed, batched=bool(batched))
         # ctor name, so sklearn-style get_params() reflection works
         self.entailment_fn = entailment_fn or lexical_equivalent
         self.answer_fn = answer_fn
@@ -146,11 +155,15 @@ class SelfConsistencyAnalyzer(Analyzer):
         from evalrx.analyzers._internals.seeds import case_seed, seeded
 
         case = cases[0]
-        # One generate call per sample, not one batch: under a seed a case's samples are
-        # then the same draws whatever the backend's batch size, and the same as before
-        # the backends batched.
+        # By default one generate call per sample, not one batch: under a seed a case's
+        # samples are then the same draws whatever the backend's batch size, and the same
+        # as before the backends batched. ``batched`` gives that up for the cost of one
+        # batch (the case's own samples only: no other case shares its random state).
         with seeded(case_seed(self.seed, case)) if self.seed is not None else nullcontext():
-            samples = [model.generate(case.inputs, **self.gen_kwargs) for _ in range(self.n)]
+            if self.batched:
+                samples = list(model.generate_batch([case.inputs] * self.n, **self.gen_kwargs))
+            else:
+                samples = [model.generate(case.inputs, **self.gen_kwargs) for _ in range(self.n)]
         raw = [str(s).strip().lower() for s in samples]
         if self.answer_fn is not None:
             norm = [str(self.answer_fn(s) or "").strip().lower() for s in samples]

@@ -151,11 +151,15 @@ def _has_media(case: Any) -> bool:
 
 
 def finish_reason_source(case: Any, host_assumed: bool) -> str:
-    """``host_assumed`` | ``backend`` | ``heuristic`` — where truncation evidence comes from."""
+    """``host_assumed`` | ``backend`` | ``token_count`` | ``heuristic`` — where truncation evidence
+    comes from. ``token_count``: the host counted the output's tokens against the cap it generated
+    under (reason-first Stage 0), a measurement like the backend's own."""
     if host_assumed:
         return "host_assumed"
     meta = getattr(case, "metadata", None) or {}
-    return "backend" if meta.get("finish_reason") in ("stop", "length") else "heuristic"
+    if meta.get("finish_reason") not in ("stop", "length"):
+        return "heuristic"
+    return "token_count" if meta.get("finish_reason_source") == "token_count" else "backend"
 
 
 def _unavailable(obs: "Observation | None", analyzer: str) -> "str | None":
@@ -273,7 +277,11 @@ def _n_check(obs: "Observation | None", case: Any, needs_counterfactual: bool,
                          assumption="open-answer task: different media is assumed to change the answer")
         slots.append(entry)
     if not slots:
-        return {**out, "state": UNTESTED, "reason": "no slot was ablated"}
+        unread = sorted(k[len("ablation_"):-len("_unreadable")] for k in row
+                        if k.startswith("ablation_") and k.endswith("_unreadable") and row[k])
+        return {**out, "state": UNTESTED,
+                "reason": f"the output after the swap commits to no readable answer ({', '.join(unread)})"
+                if unread else "no slot was ablated"}
     state = _combine(slots)
     if state == UNTESTED:
         out["reason"] = "; ".join(f"{s['slot']}: {s['reason']}" for s in slots)

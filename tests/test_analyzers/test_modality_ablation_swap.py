@@ -183,3 +183,66 @@ def test_content_rule_never_reports_a_counterfactual(tmp_path):
     f = ModalityAblationAnalyzer(mode="swap").run(_ByImage(), batch).findings
     assert {r["ablation_image_donor_kind"] for r in f["per_case"]} == {"content"}
     assert f["n_counterfactual_image"] == 0 and f["donor_rule"] == "content"
+
+
+# -- outputs that reason before they answer: compared on the answer (answer_fn) ----------------
+
+def _last_letter(case, output):
+    """'' when the output never reaches an 'Answer: X' line (e.g. cut at the token cap)."""
+    lines = [x for x in str(output).splitlines() if x.strip()]
+    return lines[-1].split(":", 1)[1].strip() if lines and lines[-1].startswith("Answer:") else ""
+
+
+def _reasoned(tmp_path, texts):
+    paths = {}
+    for name, text in texts.items():
+        p = tmp_path / f"{name}.jpg"
+        p.write_text(text)
+        paths[name] = str(p)
+    return paths
+
+
+def test_reasoned_outputs_are_compared_on_the_answer_not_on_how_the_reasoning_opens(tmp_path):
+    img = _reasoned(tmp_path, {
+        "a": "Looking at the grid, the first row holds a circle.\nAnswer: B",
+        "b": "We are given two rows of shapes; count the sides.\nAnswer: B",   # other words, same answer
+        "c": "Looking at the grid, the first row holds a circle.\nAnswer: C",   # same words, other answer
+    })
+    batch = CaseBatch([_case(0, img["a"]), _case(1, img["b"]), _case(2, img["c"])])
+    raw = {r["sample_id"]: r for r in ModalityAblationAnalyzer(mode="swap").run(_ByImage(), batch).findings["per_case"]}
+    assert raw["c0"]["grounded_in_image"] is True      # the opening of the text differs: read as a changed answer
+    keyed = {r["sample_id"]: r for r in ModalityAblationAnalyzer(mode="swap", answer_fn=_last_letter)
+             .run(_ByImage(), batch).findings["per_case"]}
+    assert keyed["c0"]["ablation_image_donor"] == "c1"
+    assert keyed["c0"]["grounded_in_image"] is False   # B before, B after
+    assert keyed["c1"]["ablation_image_donor"] == "c2"
+    assert keyed["c1"]["grounded_in_image"] is True    # B before, C after
+    assert keyed["c0"]["ablation_base_answer"] == "B" and keyed["c1"]["ablation_image_answer"] == "C"
+
+
+def test_a_counterfactual_donor_is_chosen_by_the_answer_the_reasoning_reaches(tmp_path):
+    img = _reasoned(tmp_path, {"a": "Some steps.\nAnswer: B", "b": "Other steps.\nAnswer: B", "c": "More steps.\nAnswer: C"})
+
+    def case(i, image, gold):
+        return FailureCase(id=f"c{i}", inputs=Inputs(prompt="which option", image=image), expected=gold, label=Label.FAIL)
+
+    batch = CaseBatch([case(0, img["a"], "A"), case(1, img["b"], "B"), case(2, img["c"], "C")])
+    rows = {r["sample_id"]: r for r in ModalityAblationAnalyzer(mode="swap", donor_rule="counterfactual",
+            answer_fn=_last_letter).run(_ByImage(), batch).findings["per_case"]}
+    # c0 answered B: c1's gold is B (a right answer there need not change), c2's is C
+    assert rows["c0"]["ablation_image_donor"] == "c2" and rows["c0"]["ablation_image_donor_kind"] == "counterfactual"
+    assert rows["c0"]["ablation_image_donor_expected"] == "c" and rows["c0"]["grounded_in_image"] is True
+
+
+def test_an_output_that_commits_to_no_answer_is_neither_changed_nor_unchanged(tmp_path):
+    img = _reasoned(tmp_path, {"a": "Steps that end.\nAnswer: B", "cut": "Steps that never", "b": "Steps.\nAnswer: A"})
+    model = _ByImage()
+    # c0 -> swapped to the cut image: unreadable after; c1 (the cut one) has no answer to compare against
+    batch = CaseBatch([_case(0, img["a"]), _case(1, img["cut"]), _case(2, img["b"])])
+    f = ModalityAblationAnalyzer(mode="swap", answer_fn=_last_letter).run(model, batch).findings
+    rows = {r["sample_id"]: r for r in f["per_case"]}
+    assert rows["c0"]["ablation_image_unreadable"] is True and "grounded_in_image" not in rows["c0"]
+    assert rows["c1"] == {"sample_id": "c1", "ablation_base_answer": ""}
+    assert rows["c2"]["grounded_in_image"] is True
+    assert model.calls == 3 + 2            # the cut case is not re-asked with other media
+    assert f["n_probed_image"] == 1 and f["ungrounded_rate_image"] == 0.0

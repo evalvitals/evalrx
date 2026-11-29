@@ -450,7 +450,7 @@ def _run_config(args, task: T.Task, resolved: Resolved, spec, gen_kwargs: dict, 
         "diagnosis_mode": getattr(args, "diagnosis_mode", "agentic"),
         "max_actions": getattr(args, "max_actions", 12),
         "diagnosis_retries": 1,
-        "enable_thinking": bool(args.enable_thinking),
+        "enable_thinking": bool(args.enable_thinking), "reason_first": bool(task.reason_first),
         "judge_provider": args.judge_provider, "judge_model": args.judge_model,
     }
 
@@ -483,6 +483,9 @@ def _case_labels(cases) -> list[dict[str, Any]]:
         row = {"id": c.id, "expected": c.expected, "observed": str(c.observed), "label": c.label.value}
         if "discovery_votes" in c.metadata:
             row["votes"] = c.metadata["discovery_votes"]
+        if c.metadata.get("finish_reason_source") == "token_count":
+            row["finish_reason"] = c.metadata["finish_reason"]
+            row["output_tokens"] = c.metadata["output_tokens"]
         rows.append(row)
     return rows
 
@@ -493,12 +496,35 @@ def _split_votes(cases) -> int:
     return sum(1 for v in votes if v.get("pass") and v.get("fail"))
 
 
-def _mark_short_answers_stopped(task: T.Task, cases) -> None:
-    """A terse answer that ended well below the cap is a normal EOS stop, not
-    the free-form truncation heuristic."""
+def _mark_finish(task: T.Task, cases, model, args) -> "dict[str, Any]":
+    """How each Stage 0 output ended, where the host can say; what it adds to the baseline file.
+
+    A terse answer that ended well below the cap is a normal EOS stop, not the free-form
+    truncation heuristic: a short-answer task's outputs are marked ``stop`` (assumed, not
+    measured). A reason-first output can run to the cap, so on a local model it is counted:
+    the output re-tokenised against the cap the run generated under. A finished output lost
+    its end-of-sequence token in decoding, so ``cap - 1`` tokens or more reached the cap
+    (``length``) and a shorter one stopped. Where no tokenizer is at hand (API models) nothing
+    is marked, and the audits fall back on the text's shape.
+    """
     if task.short_answer:
         for case in cases:
             case.metadata["finish_reason"] = "stop"
+        return {}
+    if not task.reason_first:
+        return {}
+    from evalrx.analyzers._internals.access import tokenizer_of
+
+    extra: dict[str, Any] = {"reason_first": True, "prompt_template": T.REASON_FIRST}
+    tok = tokenizer_of(model)
+    if tok is None:
+        return extra
+    cap = int(generation_settings(task, args)["max_new_tokens"])
+    for case in cases:
+        n = len(tok(str(case.observed or ""), add_special_tokens=False)["input_ids"])
+        case.metadata.update(finish_reason="length" if n >= cap - 1 else "stop",
+                             finish_reason_source="token_count", output_tokens=n)
+    return {**extra, "n_at_cap": sum(1 for c in cases if c.metadata["finish_reason"] == "length")}
 
 
 def _label_validation_set(model, val_manifest: Path, protocol, gen_kwargs: dict, args, task: T.Task,
@@ -513,17 +539,18 @@ def _label_validation_set(model, val_manifest: Path, protocol, gen_kwargs: dict,
     val_discovery, val_elapsed = _discover(model, val_candidates, protocol, gen_kwargs, args, task)
     val_cases = val_discovery.cases
     val_accuracy = val_discovery.n_pass / max(1, len(val_cases))
+    finish = _mark_finish(task, val_cases, model, args)
     (run_dir / "baseline_val.json").write_text(json.dumps({
         "model": args.model, "spec": spec.key, "dataset": task.name, "role": "validation",
         "n": len(val_cases), "n_pass": val_discovery.n_pass, "n_fail": val_discovery.n_fail,
         "n_unknown": val_discovery.n_unknown, "accuracy": round(val_accuracy, 4),
         "seconds": round(val_elapsed, 1), "manifest": str(val_manifest),
         "label_samples": label_samples(task, args), "n_split": _split_votes(val_cases),
+        **finish,
         "cases": _case_labels(val_cases),
     }, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"Validation baseline: PASS={val_discovery.n_pass}, FAIL={val_discovery.n_fail}, "
           f"accuracy={val_accuracy:.3f} ({val_elapsed:.0f}s, n={len(val_cases)})")
-    _mark_short_answers_stopped(task, val_cases)
     if not val_discovery.has_m4_groups:
         print("  NOTE the validation set lacks a PASS or FAIL group; the holdout "
               "M4 verification there will have nothing to contrast")
@@ -716,12 +743,13 @@ def _validation_source(args, task: T.Task, model, gen_kwargs: dict, protocol, ru
     candidates, _ = T.build_cases(task, manifest)
     found, elapsed = _discover(model, candidates, protocol, gen_kwargs, args, task)
     source = found.cases
-    _mark_short_answers_stopped(task, source)
+    finish = _mark_finish(task, source, model, args)
     (run_dir / "baseline_validation_source.json").write_text(json.dumps({
         "model": args.model, "dataset": task.name, "role": "validation source", "manifest": str(manifest),
         "n": len(source), "n_pass": found.n_pass, "n_fail": found.n_fail, "n_unknown": found.n_unknown,
         "accuracy": round(found.n_pass / max(1, len(source)), 4), "seconds": round(elapsed, 1),
         "label_samples": label_samples(task, args), "n_split": _split_votes(source),
+        **finish,
         "cases": _case_labels(source),
     }, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"Validation source: PASS={found.n_pass}, FAIL={found.n_fail}, n={len(source)} "
@@ -749,6 +777,7 @@ def _run_triage(args, task: T.Task, resolved: Resolved, spec, model, gen_kwargs:
     DIAGNOSTIC_VALIDATION (``<run>/validation/``).
     """
     from evalrx.eval_agent.triage import explore_confirm_split, run_triage
+    from evalrx.eval_agent.triage.scoring import CostTable
     from evalrx.eval_agent.triage.validation import freeze_issues, partition_bundle, validate
 
     explore, confirm = explore_confirm_split(cases, float(args.confirm_split), CONFIRM_SPLIT_SEED,
@@ -772,6 +801,10 @@ def _run_triage(args, task: T.Task, resolved: Resolved, spec, model, gen_kwargs:
     if not gen_kwargs:
         # API backends carry the sampling (and the output cap) in the runtime, not per call
         identity["runtime_generation"] = generation_settings(task, args)
+    if task.reason_first:
+        # the cases keep their ids under another prompt: an observation of the task's own prompt
+        # must not be read back for it (the key is absent otherwise, so earlier identities hold)
+        identity["prompt_template"] = T.REASON_FIRST
     explainer = _triage_explainer(args, spec) if args.triage_explanations == "judge" else None
     if explainer is None:
         ctx.config.update(m1_policy="triage_active", judge_provider=None, judge_model=None)  # none was built
@@ -780,15 +813,23 @@ def _run_triage(args, task: T.Task, resolved: Resolved, spec, model, gen_kwargs:
                           judge_model=explainer.identity["model"], triage_explanations="judge")
     extras: dict = {"modality_ablation": {"score_fn": T.score_case},
                     "prompt_contrast": {"score_fn": T.score_case}}
+    if task.reason_first:
+        # the swap check compares the answers the outputs commit to, not the opening of their reasoning
+        extras["modality_ablation"]["answer_fn"] = T.answer_key
     sampling = _sampling_kwargs(resolved, args)
     if sampling is not None:
         # API backends ignore per-call kwargs (their runtime samples); without
         # settings here the U sampling check stays untested, never trivially clear
         extras["self_consistency"] = {"gen_kwargs": sampling}
+    if task.reason_first:
+        # a case's samples in one batch: each is a full reasoned output, and one at a time
+        # the step costs several times every other step of the battery together
+        extras.setdefault("self_consistency", {})["batched"] = True
     # what discovery and validation run with alike
     shared = dict(seed=args.triage_seed,
                   stratum="gold" if task.kind in ("yes_no", "multiple_choice_letter") else "none",
                   host_assumed_finish=bool(task.short_answer), answer_contract=bool(task.output_contract),
+                  answer_first=not task.reason_first,
                   n_needs_counterfactual=task.kind in ("yes_no", "multiple_choice_letter"),
                   task_kind=task.kind, answer_fn=T.answer_key, agree_fn=T.same_answer, analyzer_kwargs=extras, price_fn=_price_fn(spec),
                   per_call_generation=sampling is not None, chunk=int(args.triage_chunk))
@@ -801,6 +842,7 @@ def _run_triage(args, task: T.Task, resolved: Resolved, spec, model, gen_kwargs:
                      **{k: baseline[k] for k in ("api_usage", "usd") if k in baseline}},
         scheduler=args.triage_scheduler, budget_usd=float(args.triage_budget_usd), explainer=explainer,
         explore_share=float(args.triage_explore_share),
+        cost_table=CostTable.load(args.triage_cost_table) if getattr(args, "triage_cost_table", None) else None,
         partition={"confirm_split": float(args.confirm_split), "split_by": args.confirm_split_by,
                    "seed": CONFIRM_SPLIT_SEED,
                    "n_explore": len(explore), "n_confirm": len(confirm) if confirm is not None else 0,
@@ -896,6 +938,7 @@ def run(args, task: T.Task, resolved: Resolved) -> int:
     if ctx is not None:
         ctx.config["n_cases"] = len(cases)
     accuracy = discovery.n_pass / max(1, len(cases))
+    finish = _mark_finish(task, cases, raw_model, args)
     baseline = {
         "model": args.model, "spec": spec.key, "hf_repo": spec.hf_repo, "backend": resolved.backend,
         "dataset": task.name, "task": task.kind, "n": len(cases),
@@ -906,6 +949,7 @@ def run(args, task: T.Task, resolved: Resolved) -> int:
         "label_samples": label_samples(task, args), "n_split": _split_votes(cases),
         # what the provider counted for the discovery pass (API models only)
         **_usage_cost(model, usage_before),
+        **finish,
         "cases": _case_labels(cases),
     }
     version = _api_model_version(model)
@@ -922,7 +966,9 @@ def run(args, task: T.Task, resolved: Resolved) -> int:
     if task.modality == "llm" and not 0.15 <= accuracy <= 0.85:
         print("  NOTE accuracy is outside the usable band [0.15, 0.85]: M2 has little to contrast "
               "and the paired tests downstream are short of power (results valid, weak)")
-    _mark_short_answers_stopped(task, cases)
+    if "n_at_cap" in finish:
+        print(f"  reason-first: {finish['n_at_cap']} of {len(cases)} outputs reached the cap of "
+              f"{generation_settings(task, args)['max_new_tokens']} tokens")
     if ctx is None:  # --baseline-only
         print(f"Done (baseline only). {run_dir / 'baseline.json'}")
         return 0

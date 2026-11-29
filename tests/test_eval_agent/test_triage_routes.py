@@ -721,6 +721,97 @@ def test_triage_steps_that_compare_answers_do_not_run_where_outputs_commit_to_no
     assert {r["U"]["state"] for r in report["cases"]} == {"not_applicable"}
 
 
+def test_steps_that_read_the_first_generated_token_do_not_run_on_reason_first_outputs(tmp_path, vlm_cases):
+    from evalrx.eval_agent.triage.controller import BATTERY
+    from evalrx.eval_agent.triage.rules import LAYERS, candidate_steps
+    from tests.tiny_whitebox import TinyVLM
+
+    # every step that scores or decodes the last prompt position says so
+    reads_first = {"attention_knockout", "causal_trace", "attention_temperature", "attention_sensitivity",
+                   "gradcam", "generic_attention", "patchscope", "tuned_lens", "layer_contrast"}
+    steps = (*BATTERY, *candidate_steps(LAYERS))
+    assert {s.analyzer for s in steps if s.first_token} == reads_first
+    assert all(s.first_token for s in steps if s.analyzer in reads_first)
+
+    model = TinyVLM("qwen2_5_vl")
+    ident = {"spec": model.spec.key, "backend": "tiny", "generation": {"max_new_tokens": 4096}}
+    report = run_triage(model, vlm_cases, out_dir=tmp_path / "rf", model_identity=ident, n_fail=2,
+                        task_kind="yes_no", n_needs_counterfactual=True, answer_first=False, progress=None,
+                        scheduler="rules", analyzer_kwargs={"self_consistency": {"gen_kwargs": {"temperature": 1.0}}})
+    steps = _steps(report)
+    for key in ("attention_knockout", "patchscope"):
+        assert steps[key]["status"] == "not_applicable" and "cost" not in steps[key]
+        assert steps[key]["reason"] == ("step is for outputs that begin with the answer: it reads the first "
+                                        "generated token, and this task's outputs reason before they answer")
+    # the checks the routes are labelled from still run, and so does the media-token readout
+    for key in ("answer_extraction_audit", "termination_audit", "modality_ablation", "self_consistency",
+                "prompt_reword", "embed_lens"):
+        assert steps[key]["status"] == OK
+    assert report["settings"]["answer_first"] is False
+    assert all(r["knockout"]["state"] == "untested" for r in report["cases"])
+    assert report["checks"]["no_zero_for_failure"] is True
+
+    plain = run_triage(model, vlm_cases, out_dir=tmp_path / "plain", model_identity=ident, n_fail=2,
+                       task_kind="yes_no", n_needs_counterfactual=True, progress=None, scheduler="rules",
+                       analyzer_kwargs={"self_consistency": {"gen_kwargs": {"temperature": 1.0}}})
+    assert _steps(plain)["attention_knockout"]["status"] == OK and plain["settings"]["answer_first"] is True
+
+
+def test_a_step_asking_for_room_never_gets_less_than_the_hosts_cap():
+    from evalrx.eval_agent.triage.controller import _Run
+    from evalrx.eval_agent.triage.rules import LAYERS, candidate_steps
+
+    describe = next(s for s in candidate_steps(LAYERS) if s.name == "describe_first")
+
+    def cap(host, **kwargs):
+        run = _Run(_BlackBox(), CaseBatch([]), None, context={"model": {"generation": {"max_new_tokens": host}}},
+                   extras={}, task_kind=None, budget_sec=0.0, price_fn=None, run_logger=None, say=print, **kwargs)
+        return run.config(describe).get("gen_kwargs"), run.output_cap(describe)
+
+    assert cap(16) == ({"max_new_tokens": 256}, 256)          # a terse task: the step makes its own room
+    assert cap(4096) == ({"max_new_tokens": 4096}, 4096)      # reason-first: the host's cap stands
+    assert cap(4096, per_call_generation=False) == (None, 4096)   # a backend that drops per-call settings
+
+
+def test_a_wrapper_that_cues_an_immediate_answer_is_not_a_rewording_of_a_reason_first_prompt():
+    from evalrx.eval_agent.triage.controller import BATTERY, _Run
+
+    reword = next(s for s in BATTERY if s.name == "prompt_reword")
+    threshold = next(s for s in BATTERY if s.name == "prompt_threshold")
+
+    def strategies(step, **kwargs):
+        run = _Run(_BlackBox(), CaseBatch([]), None, context={"model": {}}, extras={}, task_kind=None,
+                   budget_sec=0.0, price_fn=None, run_logger=None, say=print, **kwargs)
+        return sorted(run.config(step)["strategies"])
+
+    assert strategies(reword) == ["baseline", "instruction_frame", "question_frame"]
+    assert strategies(reword, answer_first=False) == ["baseline", "instruction_frame"]
+    assert strategies(threshold, answer_first=False) == ["baseline", "sensitive"]   # no such wrapper: unchanged
+
+
+def test_triage_a_swap_whose_output_reaches_no_answer_leaves_n_untested():
+    cases = CaseBatch([FailureCase(id="f", inputs=Inputs(prompt="q", image="f.png"), expected="A", observed="so B",
+                                   label=Label.FAIL)])
+    swap = _obs("modality_ablation", [{"sample_id": "f", "ablation_base_answer": "B", "ablation_image_is_swap": True,
+                                       "ablation_image_donor": "g", "ablation_image_donor_kind": "counterfactual",
+                                       "ablation_image_donor_expected": "c", "ablation_image_answer": "",
+                                       "ablation_image_unreadable": True}], params={"mode": "swap"})
+    rec = triage_cases(cases, {"modality_ablation": swap}, host_assumed_finish=False, answer_contract=True)[0]
+    assert rec["N"]["state"] == "untested" and "no readable answer (image)" in rec["N"]["reason"]
+
+
+def test_triage_truncation_counted_by_the_host_is_a_measurement():
+    cases = CaseBatch([FailureCase(id="f", inputs=Inputs(prompt="q"), expected="A", observed="so it could be",
+                                   label=Label.FAIL, metadata={"finish_reason": "length", "output_tokens": 4095,
+                                                               "finish_reason_source": "token_count"})])
+    aea = _obs("answer_extraction_audit", [{"sample_id": "f", "output_truncated": 1, "gave_up": 0}])
+    rec = triage_cases(cases, {"answer_extraction_audit": aea}, host_assumed_finish=False,
+                       answer_contract=True)[0]
+    trunc = [x for x in rec["H"]["fields"] if x["field"] == "output_truncated"][0]
+    assert trunc["state"] == "fired" and trunc["provenance"] == "token_count"
+    assert rec["routes"] == ["H"]
+
+
 def test_code_version_hashes_per_package_directory_and_reads_a_snapshot_ref(tmp_path):
     from evalrx.eval_agent.triage.controller import _code_version, code_label
 
