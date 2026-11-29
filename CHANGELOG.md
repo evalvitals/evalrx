@@ -6,6 +6,17 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — one-command evaluation-log demo
+
+`evalrx demo` runs the default explore + held-out-confirmation workflow on a
+packaged 120-row sample of real VLM evaluation records, with no subject model,
+model weights, images, or GPU required. The sample, data card, analysis
+question, outcome column, and image-level grouping ship in the wheel; the user
+only selects an installed, authenticated coding-agent backend. The README and
+new `docs/getting_started.md` now lead with this path and a minimal own-data
+JSONL example; the previous Quickstart remains available as **Workflows and API
+Examples**.
+
 ### Added — `--reason-first`: Stage 0 can ask for the reasoning before the answer
 
 A task's own prompt asks for the answer alone ("Answer with only the option letter."),

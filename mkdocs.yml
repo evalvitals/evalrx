@@ -32,7 +32,8 @@ theme:
 
 nav:
   - Overview: overview.md
-  - Quickstart: quickstart.md
+  - Quickstart: getting_started.md
+  - Workflows & API Examples: quickstart.md
   - Colab TPU Tutorial: colab_tpu.md
   - Command-Line Interface: cli.md
   - Exploratory Analysis (M2/M3): m2_analysis.md
