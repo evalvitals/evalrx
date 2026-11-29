@@ -85,6 +85,7 @@ class AttentionKnockoutAnalyzer(Analyzer):
     requires = frozenset({Capability.ATTENTION, Capability.LOGITS})
     #: depths, bands and patch sites are execution steps (a layer on a plain stack)
     execution_steps = True
+    taps_attention = True
     applies_to_modalities = frozenset({"image", "video", "audio"})
     requires_modalities = frozenset({"image", "video", "audio"})
     signal_docs = {

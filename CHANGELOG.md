@@ -39,6 +39,13 @@ layer, so nothing changes there.
   decoder by layer module cannot report numbers read from the wrong executions.
   `Analyzer.writes_residual` lets the triage gate say beforehand that a residual patch is
   not possible on a stack with side state.
+- `Analyzer.taps_attention` (set on `attention_knockout`, `attention_sensitivity`,
+  `attention_temperature`, `generic_attention`): the triage gate asks the analyzer's own
+  check (`check_editable_attention`) before the run. On a model whose attention the tap
+  cannot act on (latent or unverified semantics, e.g. the Inkling 2 loop specs) the action
+  is now `unsupported` with that reason. Before, the gate let it through and the analyzer
+  raised, so the action was typed `failed`, the battery stopped after its first chunk and
+  `battery_covers_sample` was false for it.
 - Moved to execution steps (23 of the 26 white-box analyzers). Their findings carry
   `execution` on a looped model, and `n_layers` there counts executions.
   - Attention edits and readouts: `attention_knockout`, `attention_sensitivity`,

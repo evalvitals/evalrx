@@ -195,6 +195,13 @@ class Analyzer(ABC):
     #: layer reads and is refused (``analyzers/_internals/residual.py``); a host that
     #: knows this beforehand reports the analysis as not runnable instead of failed.
     writes_residual: bool = False
+    #: True when the analysis edits or differentiates the decoder's attention weights
+    #: through the attention tap (``analyzers/_internals/attn_tap.py``). That needs a
+    #: decoder whose token mixing is, at every layer, a softmax attention or a supported
+    #: linear-attention mixer; on latent or unverified attention the analysis refuses
+    #: (``check_editable_attention``). A host that knows this beforehand reports the
+    #: analysis as not runnable instead of failed.
+    taps_attention: bool = False
     #: ``metric name -> what it measures, in one plain sentence``.
     #:
     #: The analyzer is the only thing that knows what its own numbers mean, and

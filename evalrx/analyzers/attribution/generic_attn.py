@@ -73,6 +73,7 @@ class GenericAttentionExplainability(Analyzer):
     requires = frozenset({Capability.ATTENTION, Capability.GRADIENTS, Capability.LOGITS})
     #: relevance is propagated through the layer executions in the order the model runs them
     execution_steps = True
+    taps_attention = True
     applies_to_modalities = frozenset({"text", "image"})
     signal_docs = {
         "rel_margin": ("Answer margin", "Logit margin of the target answer token being explained."),

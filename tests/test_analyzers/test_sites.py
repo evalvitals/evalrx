@@ -286,6 +286,47 @@ def test_selection_offers_a_looped_model_only_the_step_addressed_white_box_analy
     assert "loop_contrast" not in plain
 
 
+TAPPING = ("attention_knockout", "attention_sensitivity", "attention_temperature", "generic_attention")
+
+
+def test_the_gate_says_beforehand_that_the_attention_tap_cannot_act():
+    """The reason is the analyzer's own refusal, so the action is typed unsupported (no model
+    call, the battery counts it as covered) and not failed."""
+    from evalrx.core.spec import AttnSemantics
+    from evalrx.eval_agent.triage.actions import UNSUPPORTED, ProbeAction
+    from evalrx.eval_agent.triage.executor import execute
+
+    cases = _batch()
+    unverified = TinyVLM("qwen2_5_vl", attn_semantics=AttnSemantics.UNVERIFIED)
+    plain = TinyVLM("qwen2_5_vl")
+    for name in TAPPING:
+        analyzer = registry.analyzers.get(name)()
+        assert analyzer.taps_attention
+        why = gate(analyzer, unverified, cases)
+        assert why and "attn_semantics='unverified'" in why and why.startswith(name)
+        with pytest.raises(ValueError) as refusal:
+            analyzer.run(unverified, cases)
+        assert str(refusal.value) == why
+        assert gate(analyzer, plain, cases) is None
+    # an analyzer that only reads the residual stream is not held back by the attention
+    assert gate(registry.analyzers.get("gradcam")(), unverified, cases) is None
+    # the flag is set on exactly the analyzers that make this check themselves
+    import inspect
+    import sys
+
+    registered = registry.analyzers.all()
+    assert {n for n, cls in registered.items() if cls.taps_attention} == set(TAPPING)
+    assert {n for n, cls in registered.items()
+            if "check_editable_attention(" in inspect.getsource(sys.modules[cls.__module__])} == set(TAPPING)
+
+    action = ProbeAction(analyzer="attention_knockout", config={}, case_ids=tuple(c.id for c in cases),
+                         route="N", purpose="t")
+    seen = execute(action, "a", 1, registry.analyzers.get("attention_knockout")(), unverified, cases,
+                   fidelity_check="edit")
+    assert seen.status == UNSUPPORTED and "attn_semantics='unverified'" in seen.error
+    assert seen.cost["calls"] == {}
+
+
 # -- the moved analyzers ----------------------------------------------------------------------
 
 

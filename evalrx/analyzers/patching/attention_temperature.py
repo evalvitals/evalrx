@@ -74,6 +74,7 @@ class AttentionTemperatureAnalyzer(Analyzer):
     requires = frozenset({Capability.ATTENTION, Capability.LOGITS})
     #: bands and edited layers are execution steps (a layer on a plain stack)
     execution_steps = True
+    taps_attention = True
     applies_to_modalities = frozenset({"image", "video", "audio"})
     requires_modalities = frozenset({"image", "video", "audio"})
     signal_docs = {
