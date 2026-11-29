@@ -37,6 +37,8 @@ evalrx explore ./results \
 
 Replace `codex` with `claude_code`, `opencode`, `gemini_cli`, `kimi_cli`, or `antigravity` if needed. The selected coding-agent CLI must be installed and authenticated separately.
 
+To re-test findings on unseen rows, add `--holdout-frac 0.4 --holdout-confirm`. Use `--group-col` when multiple rows come from the same item. See [held-out confirmation](https://evalvitals.github.io/evalrx/holdout_confirmation/).
+
 Open an existing report or export a standalone HTML file:
 
 ```bash
@@ -101,7 +103,7 @@ Repairs are ordered by how deeply they change the system. The default ceiling is
 | L2 | Multi-call inference, tools, and aggregation around an unchanged model |
 | L3a | Read model internals, such as attention-guided cropping or contrastive decoding |
 | L3b | Modify model internals, such as attention reweighting or activation steering |
-| L4 | Fine-tuning or training-free weight edits |
+| L4 | Fine-tuning or weight-space edits |
 
 L3b and L4 require open weights. API backends support repairs up to L2. See [Intervention & Verification](docs/intervention.md) and [Weight Edits & Probe Tools](docs/wsp_and_probe_tools.md) for details and limitations.
 
