@@ -175,6 +175,10 @@ REWORD_STRATEGIES = {
     "question_frame": "Question: {prompt}\nAnswer:",
     "instruction_frame": "Answer the following question.\n\n{prompt}",
 }
+#: Wrappers that end on a cue to answer at once. On a task whose outputs reason before they
+#: answer such a wrapper changes how the model answers (directly, without the reasoning), not
+#: only the wording, so a moved answer is not the rewording signal: the step runs without them.
+ANSWER_CUED = ("question_frame",)
 #: A changed decision criterion, not a rewording: tells a stable "no" that
 #: moves when the model is told not to default to it from one that does not.
 THRESHOLD_STRATEGIES = {"baseline": "{prompt}", "sensitive": _PROMPT_STRATEGIES["sensitive"]}
@@ -203,7 +207,7 @@ BATTERY: tuple[PlanStep, ...] = (
              calls_per_case={"generate": 2}),
     PlanStep("attention_knockout", {"target": "prediction"}, "N1",
              "cut text-to-media attention per layer band; margin change of the model's own first answer token",
-             fidelity_check="edit", calls_per_case={"forward": 5}, evidence=MEDIA_ATTENTION_CUT),
+             fidelity_check="edit", calls_per_case={"forward": 5}, evidence=MEDIA_ATTENTION_CUT, first_token=True),
     PlanStep("self_consistency", {"n": 5}, "U",
              "re-sample each case at the host's frozen sampling settings; another answer sampled "
              "more often than the Stage-0 answer is the U signal",
@@ -226,7 +230,8 @@ BATTERY: tuple[PlanStep, ...] = (
              "decode the answer position at every layer and the media tokens at three depths: "
              "how early the model's own answer was readable, and whether the question word is "
              "read off the media",
-             fidelity_check="patch", calls_per_case={"forward": 1}, deferred=True, evidence=LAYER_READOUT),
+             fidelity_check="patch", calls_per_case={"forward": 1}, deferred=True, evidence=LAYER_READOUT,
+             first_token=True),
 )
 
 
@@ -357,10 +362,12 @@ class _Run:
                  extras: dict[str, dict[str, Any]], task_kind: "str | None", budget_sec: float,
                  price_fn: Any, run_logger: Any, say: Callable[[str], None],
                  per_call_generation: bool = True, budget_usd: float = 0.0, chunk: int = 0,
-                 answer_keyed: bool = True, cost_table: "CostTable | None" = None) -> None:
+                 answer_keyed: bool = True, cost_table: "CostTable | None" = None,
+                 answer_first: bool = True) -> None:
         self.model, self.ledger, self.context, self.extras = model, ledger, context, extras
         self.cost_table = cost_table   # fixed prices for decisions and estimates (None: measured costs)
         self.answer_keyed = answer_keyed  # the task's outputs commit to a categorical answer
+        self.answer_first = answer_first  # ... and begin with it (False: they reason before they answer)
         self.per_call_generation, self.budget_usd, self.chunk = per_call_generation, budget_usd, chunk
         self.task_kind, self.budget_sec, self.price_fn, self.run_logger, self.say = (
             task_kind, budget_sec, price_fn, run_logger, say)
@@ -380,8 +387,20 @@ class _Run:
         """The constructor arguments the step actually runs with: on a backend that drops
         per-call generation settings it gets none, so its identity says what ran."""
         config = {**step.config, **self.extras.get(step.analyzer, {})}
+        strategies = config.get("strategies")
+        if not self.answer_first and isinstance(strategies, dict) and any(k in strategies for k in ANSWER_CUED):
+            kept = {k: v for k, v in strategies.items() if k not in ANSWER_CUED}
+            if len(kept) > 1:  # the baseline and at least one wrapper are left to compare
+                config["strategies"] = kept
         if not self.per_call_generation:
             config.pop("gen_kwargs", None)
+            return config
+        asked = (config.get("gen_kwargs") or {}).get("max_new_tokens")
+        host = output_cap(self.context.get("model") or {})
+        if asked is not None and host is not None and host > int(asked):
+            # a per-call cap makes room the task's own cap lacks; it never takes room away
+            # (reason-first outputs need the host's cap whatever else the step asks for)
+            config["gen_kwargs"] = {**config["gen_kwargs"], "max_new_tokens": host}
         return config
 
     def output_cap(self, step: PlanStep) -> "int | None":
@@ -400,6 +419,9 @@ class _Run:
             return f"for task kinds {list(step.task_kinds)}; this task is {self.task_kind!r}"
         if step.needs_answer and not self.answer_keyed:
             return "for tasks whose outputs commit to a categorical answer; this task's do not"
+        if step.first_token and not self.answer_first:
+            return ("for outputs that begin with the answer: it reads the first generated token, and "
+                    "this task's outputs reason before they answer")
         return None
 
     def gate(self, step: PlanStep, ids: "list[str]") -> "tuple[str, str] | None":
@@ -678,6 +700,7 @@ def run_triage(
     stratum: str = "gold",
     host_assumed_finish: bool = False,
     answer_contract: bool = False,
+    answer_first: bool = True,
     n_needs_counterfactual: bool = False,
     task_kind: "str | None" = None,
     answer_fn: "Callable[[Any, str], str | None] | None" = None,
@@ -723,6 +746,9 @@ def run_triage(
         stratum:             ``"gold"`` (match PASS on the gold answer) or ``"none"``.
         host_assumed_finish: the host, not the backend, set ``finish_reason``.
         answer_contract:     the task declares an answer tag or output contract.
+        answer_first:        the outputs begin with the answer. ``False`` (``--reason-first``): they
+                             reason first, and the steps that read the first generated token
+                             (``PlanStep.first_token``) are recorded as ``not_applicable`` and not run.
         n_needs_counterfactual: few-answer task (yes/no, letters): a swap only tests N
                              with a counterfactual donor. Donors are drawn from the
                              whole of *explore*, never from outside it. Elsewhere the
@@ -798,7 +824,8 @@ def run_triage(
     run = _Run(model, explore, ledger, context={"policy": POLICY_VERSION, "model": model_identity},
                extras=extras, task_kind=task_kind, budget_sec=budget_sec, price_fn=price_fn,
                run_logger=run_logger, say=say, per_call_generation=per_call_generation, budget_usd=budget_usd,
-               chunk=chunk, answer_keyed=commits_to_answers(explore, answer_fn), cost_table=cost_table)
+               chunk=chunk, answer_keyed=commits_to_answers(explore, answer_fn), cost_table=cost_table,
+               answer_first=answer_first)
     rank_of = partial(rank, seed)
     triage = partial(triage_cases, host_assumed_finish=host_assumed_finish, answer_contract=answer_contract,
                      n_needs_counterfactual=n_needs_counterfactual, answer_fn=answer_fn, agree_fn=agree_fn,
@@ -1577,6 +1604,7 @@ def run_triage(
         "model": model_identity,
         "sample": draw.to_dict(),
         "settings": {"host_assumed_finish": host_assumed_finish, "answer_contract": answer_contract,
+                     "answer_first": answer_first,
                      "n_needs_counterfactual": n_needs_counterfactual, "budget_sec": budget_sec,
                      "common_answers": common_answers(explore, answer_fn),
                      "task_kind": task_kind, "answer_fn": canonical(answer_fn), "agree_fn": canonical(agree_fn),

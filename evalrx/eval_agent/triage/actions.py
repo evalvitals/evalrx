@@ -89,6 +89,11 @@ class PlanStep:
     (the task's answer key), so it is not applicable on a task whose outputs
     commit to none (open captions).
 
+    ``first_token``: the step reads the answer where the model's first generated
+    token is predicted (the last position of the prompt: a logit margin, a relevance
+    map of it, a layer-by-layer readout). Where outputs reason before they answer
+    (``--reason-first``), that token starts the reasoning, so the step is not applicable.
+
     ``deferred``: a battery step no route reads (a descriptive reading): the
     rules run it once the sample has settled, and the scored scheduler takes it
     as a candidate of the layer it serves instead of running it up front.
@@ -113,6 +118,7 @@ class PlanStep:
     caveat: str = ""
     min_output_tokens: int = 0
     needs_answer: bool = False
+    first_token: bool = False
     deferred: bool = False
     evidence: str = ""
 

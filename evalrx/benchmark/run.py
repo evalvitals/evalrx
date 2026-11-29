@@ -77,6 +77,12 @@ def build_parser(p: argparse.ArgumentParser | None = None) -> argparse.ArgumentP
     p.add_argument("--enable-thinking", action="store_true",
                    help="turn the model's thinking mode ON for every call (default OFF on every model; "
                         "gemini: leave the API's default level instead of sending the floor)")
+    p.add_argument("--reason-first", action="store_true",
+                   help="ask every question (Stage 0 and each step that re-asks) with an instruction to reason "
+                        f"step by step before the answer, under an output cap of at least {T.REASON_FIRST_TOKENS} "
+                        "tokens (--max-new-tokens overrides). Stage 0 then records per output whether it reached "
+                        "the cap; triage steps that read the answer at the first generated token are not "
+                        "applicable. Default off: the task's own prompt and cap")
     p.add_argument("--judge-provider", choices=["agy", "claude", "codex", "gemini"], default="claude")
     p.add_argument("--judge-model", default=None,
                    help="default per provider: claude -> sonnet, codex -> gpt-5.6-terra")
@@ -297,6 +303,8 @@ def run_args(args) -> int:
     task = T.get(dataset)
     if task.modality != args.modality:
         raise SystemExit(f"dataset {dataset!r} is a {task.modality} task, not {args.modality}")
+    if getattr(args, "reason_first", False):
+        task = T.reason_first(task)
     args.backend = args.backend or default_backend(args.modality)
     resolved = resolve(args.model, args.modality, args.backend)
     from .runner import run

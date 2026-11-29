@@ -64,3 +64,41 @@ def test_the_callers_random_state_is_left_as_it_was_and_none_keeps_the_global_st
     one = _samples(unseeded, _case("is it red?"))
     torch.manual_seed(6)
     assert _samples(unseeded, _case("is it red?")) != one
+
+
+class _BatchSampler(_Sampler):
+    """A backend with a real batch call: one draw of the random state for the whole batch."""
+
+    def __init__(self):
+        self.calls = []
+
+    def generate(self, inputs, **kwargs):
+        self.calls.append(1)
+        return super().generate(inputs, **kwargs)
+
+    def generate_batch(self, inputs, **kwargs):
+        self.calls.append(len(inputs))
+        return [["yes", "no", "maybe", "unsure"][int(i)] for i in torch.randint(0, 4, (len(inputs),))]
+
+
+def test_batched_draws_a_cases_samples_in_one_call_and_the_default_does_not():
+    from evalrx.analyzers.uncertainty.self_consistency import SelfConsistencyAnalyzer
+
+    case = _case("is it red?")
+    one_by_one = _BatchSampler()
+    SelfConsistencyAnalyzer(n=6).run(one_by_one, CaseBatch([case]))
+    assert one_by_one.calls == [1] * 6
+    model = _BatchSampler()
+    result = SelfConsistencyAnalyzer(n=6, batched=True).run(model, CaseBatch([case]))
+    assert model.calls == [6] and len(result.artifacts["samples"]) == 6
+    assert result.findings["n_samples"] == 6 and len(set(result.artifacts["samples"])) > 1
+    torch.rand(100)                                  # the seed still fixes the draws of a rerun
+    again = SelfConsistencyAnalyzer(n=6, batched=True).run(_BatchSampler(), CaseBatch([case]))
+    assert again.artifacts["samples"] == result.artifacts["samples"]
+
+
+def test_batched_works_on_a_backend_without_a_batch_call():
+    from evalrx.analyzers.uncertainty.self_consistency import SelfConsistencyAnalyzer
+
+    samples = _samples(SelfConsistencyAnalyzer(n=5, batched=True), _case("is it red?"))
+    assert len(samples) == 5 and samples == _samples(SelfConsistencyAnalyzer(n=5, batched=True), _case("is it red?"))

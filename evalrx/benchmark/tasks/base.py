@@ -20,6 +20,14 @@ from typing import Any, Callable
 
 from ..scoring import score_output
 
+#: ``--reason-first``: the instruction put before every question, and the output cap it gets when
+#: the run names none. Measured on the four PuzzleVQA scenes with Qwen3.5-9B (1270 test questions,
+#: greedy, thinking off): the tasks' own prompts 0.443 correct; this instruction under a 1024-token
+#: cap 0.588 with 35% of the outputs unfinished; under 4096 tokens 0.761 with 6% unfinished. The
+#: model's thinking mode under 4096 tokens: 0.576, 38% unfinished.
+REASON_FIRST = "First think through the problem step by step, then answer the question. {prompt}"
+REASON_FIRST_TOKENS = 4096
+
 
 @dataclass(frozen=True)
 class Task:
@@ -38,6 +46,7 @@ class Task:
     max_new_tokens: int = 64
     output_contract: dict | None = None        # copied into protocol + case metadata when set
     short_answer: bool = True                  # terse EOS answers: mark finish_reason="stop"
+    reason_first: bool = False                 # ask every question under REASON_FIRST (see reason_first())
     source: str = ""                           # citation / hub id for the README matrix
 
 
@@ -71,6 +80,26 @@ def _resolve_media(base: Path, rel: str | None) -> str | None:
     return str(path)
 
 
+def reason_first(task: Task) -> Task:
+    """*task* asked reason-first: the same rows, scorer and protocol, every prompt under
+    :data:`REASON_FIRST`, room for the reasoning (at least :data:`REASON_FIRST_TOKENS`), and outputs
+    that are no longer terse: the answer comes after the reasoning, not as the first generated
+    token, and an output can run to the cap (so ``finish_reason`` is measured, not assumed).
+
+    A letter or yes/no task that declares no output contract gets the one of its kind (each case
+    with its own options): the output audits then read the answer a reasoned output commits to
+    (an "answer is X" marker or a last line that is only the answer) instead of taking the last
+    line of the reasoning for it. On the stored reason-first outputs of the four PuzzleVQA scenes
+    that took the finished outputs the audits flag from 128 of 1188 to 46."""
+    from dataclasses import replace
+
+    contract = task.output_contract
+    if contract is None and task.kind in ("multiple_choice_letter", "yes_no"):
+        contract = {"kind": task.kind}
+    return replace(task, reason_first=True, short_answer=False, output_contract=contract,
+                   max_new_tokens=max(int(task.max_new_tokens), REASON_FIRST_TOKENS))
+
+
 def build_cases(task: Task, manifest: Path, limit: int = 0):
     """``(CaseBatch, rows)`` — unlabeled candidates for the discovery pass."""
     from evalrx.core.case import CaseBatch, FailureCase, Inputs, Provenance, Source
@@ -91,10 +120,16 @@ def build_cases(task: Task, manifest: Path, limit: int = 0):
             metadata["choices"] = list(row["choices"])
         if task.output_contract:
             metadata["output_contract"] = dict(task.output_contract)
+            if task.reason_first and row.get("choices"):
+                metadata["output_contract"].setdefault("choices", list(row["choices"]))
+        prompt = str(row["prompt"])
+        if task.reason_first:
+            metadata["prompt_template"] = REASON_FIRST
+            prompt = REASON_FIRST.format(prompt=prompt)
         cases.append(FailureCase(
             id=str(row["id"]),
             inputs=Inputs(
-                prompt=str(row["prompt"]),
+                prompt=prompt,
                 image=_resolve_media(manifest.parent, row.get("image")),
                 audio=_resolve_media(manifest.parent, row.get("audio")),
             ),

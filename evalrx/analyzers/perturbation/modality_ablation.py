@@ -123,6 +123,9 @@ class ModalityAblationAnalyzer(Analyzer):
         'ablation_audio_answer': 'Swap mode: the answer with the audio swapped (or dropped).',
         'ablation_image_answer': 'Swap mode: the answer with the image swapped (or dropped).',
         'ablation_video_answer': 'Swap mode: the answer with the video swapped (or dropped).',
+        'ablation_audio_unreadable': 'With an answer_fn: the output with the audio ablated commits to no readable answer, so it is neither changed nor unchanged.',
+        'ablation_image_unreadable': 'With an answer_fn: the output with the image ablated commits to no readable answer, so it is neither changed nor unchanged.',
+        'ablation_video_unreadable': 'With an answer_fn: the output with the video ablated commits to no readable answer, so it is neither changed nor unchanged.',
         'ablation_audio_donor_kind': "Swap mode: 'counterfactual' (same question, different audio, gold differs from the model's answer), 'content' (different audio only) or None (dropped).",
         'ablation_image_donor_kind': "Swap mode: 'counterfactual' (same question, different image, gold differs from the model's answer), 'content' (different image only) or None (dropped).",
         'ablation_video_donor_kind': "Swap mode: 'counterfactual' (same question, different video, gold differs from the model's answer), 'content' (different video only) or None (dropped).",
@@ -165,6 +168,7 @@ class ModalityAblationAnalyzer(Analyzer):
     mode: str
     slots: 'tuple[str, ...] | None'
     score_fn: Optional[Callable[['FailureCase', str], Optional[bool]]]
+    answer_fn: Optional[Callable[['FailureCase', str], Optional[str]]]
     max_cases: int
     donor_rule: str
     donor_pool: 'CaseBatch | None'
@@ -177,6 +181,7 @@ class ModalityAblationAnalyzer(Analyzer):
         max_cases: int = 0,
         donor_rule: str = "content",
         donor_pool: "CaseBatch | None" = None,
+        answer_fn: Optional[Callable[["FailureCase", str], Optional[str]]] = None,
     ) -> None:
         """
         Args:
@@ -197,13 +202,22 @@ class ModalityAblationAnalyzer(Analyzer):
             donor_pool: swap only — the cases donors may come from (e.g. the
                         whole data partition the probed batch was drawn from);
                         ``None`` = the probed batch itself.
+            answer_fn:  ``(case, output) -> answer key`` (``""`` = the output
+                        commits to no readable answer, ``None`` = the task has
+                        no key). Given, the answers before and after are
+                        compared on that key and not on the opening of the raw
+                        text, so an output that reasons before it answers is
+                        compared on its answer. A case whose unablated output
+                        commits to no readable answer is then not ablated, and
+                        a slot whose ablated output commits to none gets
+                        ``ablation_<slot>_unreadable`` and no ``grounded_in_<slot>``.
         """
         if mode not in ("drop", "swap"):
             raise ValueError(f"mode must be 'drop' or 'swap'; got {mode!r}")
         if donor_rule not in DONOR_RULES:
             raise ValueError(f"donor_rule must be one of {DONOR_RULES}; got {donor_rule!r}")
         super().__init__(mode=mode, slots=slots, score_fn=score_fn, max_cases=max_cases,
-                         donor_rule=donor_rule, donor_pool=donor_pool)
+                         donor_rule=donor_rule, donor_pool=donor_pool, answer_fn=answer_fn)
 
     # -- helpers -------------------------------------------------------
     def _slots_of(self, case: "FailureCase") -> "list[str]":
@@ -297,13 +311,22 @@ class ModalityAblationAnalyzer(Analyzer):
         # Two batches. First each case as asked (the control, asked again rather
         # than read from ``case.observed``); then once per ablated slot, as a
         # counterfactual donor is chosen by the answer the control gave.
+        def keyed(case: Any, text: str) -> "tuple[str, str, bool]":
+            """(key the answers are compared on, what the row shows, readable)."""
+            key = self.answer_fn(case, text) if self.answer_fn is not None else None
+            if key is None:  # no answer_fn, or the task has no key: the opening of the raw text
+                return _norm_answer(text), text[:120], True
+            return _norm_answer(str(key)), str(key), bool(str(key).strip())
+
         base_answers = [str(out) for out in model.generate_batch([case.inputs for case in selected])]
         plan: list[tuple[Any, str, list[tuple[str, str, Any]]]] = []
         asked: list[Any] = []
         for case, base_answer in zip(selected, base_answers):
             ablations: list[tuple[str, str, Any]] = []
-            for slot in self._slots_of(case):
-                found = find_donor(slot, case, _norm_answer(base_answer)) if swap else None
+            base_key, _, readable = keyed(case, base_answer)
+            # no readable answer to compare against: nothing is asked of this case
+            for slot in self._slots_of(case) if readable else ():
+                found = find_donor(slot, case, base_key) if swap else None
                 donor: Any = found[1] if found else None
                 # swap with no donor degrades to drop rather than skipping: the
                 # weaker evidence is still evidence, and silently probing nothing
@@ -311,34 +334,38 @@ class ModalityAblationAnalyzer(Analyzer):
                 ablations.append((slot, "swap" if donor is not None else "drop", found))
                 asked.append(dataclasses.replace(case.inputs, **{slot: donor}))
             plan.append((case, base_answer, ablations))
-        answers = iter(str(out) for out in model.generate_batch(asked))
+        answers = iter(str(out) for out in model.generate_batch(asked)) if asked else iter(())
 
         for case, base_answer, ablations in plan:
-            base_key = _norm_answer(base_answer)
+            base_key, base_shown, _ = keyed(case, base_answer)
             base_verdict = score(case, base_answer)
             if base_verdict is not None:
                 by_strategy[BASELINE][case.id] = float(bool(base_verdict))
 
             row: dict[str, Any] = {"sample_id": case.id}
             if swap:
-                row["ablation_base_answer"] = base_answer[:120]
+                row["ablation_base_answer"] = base_shown
             for slot, effective, found in ablations:
                 modes_used.setdefault(slot, set()).add(effective)
                 answer = next(answers)
-                changed = _norm_answer(answer) != base_key
+                answer_key, answer_shown, readable = keyed(case, answer)
+                changed = answer_key != base_key
 
-                probed[slot] += 1
-                if not changed:
-                    ungrounded[slot] += 1
                 # Flat scalars only: the per-case harvester reads one level, so a
                 # nested {slot: {...}} here would reach no statistic at all.
-                row[f"grounded_in_{slot}"] = bool(changed)
+                if readable:
+                    probed[slot] += 1
+                    if not changed:
+                        ungrounded[slot] += 1
+                    row[f"grounded_in_{slot}"] = bool(changed)
+                else:  # e.g. cut at the token cap before an answer: neither changed nor unchanged
+                    row[f"ablation_{slot}_unreadable"] = True
                 row[f"ablation_{slot}_is_swap"] = effective == "swap"
                 if swap:
                     row[f"ablation_{slot}_donor"] = found[0] if found else None
                     row[f"ablation_{slot}_donor_kind"] = found[2] if found else None
                     row[f"ablation_{slot}_donor_expected"] = found[3] if found else None
-                    row[f"ablation_{slot}_answer"] = answer[:120]
+                    row[f"ablation_{slot}_answer"] = answer_shown
 
                 strategy = f"without_{slot}"
                 verdict = score(case, answer)
