@@ -104,13 +104,15 @@ LAYERS: tuple[Layer, ...] = (
                  key="termination_continue", calls_per_case={"generate": 1}),)),
     Layer("N1", "N", "does the media path carry a measurable effect on the answer", (
         PlanStep("causal_trace", {"target": "prediction"}, "N1", "corrupt the media, restore one site at a time",
-                 calls_per_case={"forward": 20}, evidence=MEDIA_NOISE),),
+                 calls_per_case={"forward": 20}, evidence=MEDIA_NOISE, first_token=True),),
         served_by=("attention_knockout",)),
     Layer("N2", "N", "does reading the media with sharper or flatter attention change the answer margin", (
         PlanStep("attention_temperature", {"target": "prediction"}, "N2", "rescale the media attention temperature",
-                 fidelity_check="edit", calls_per_case={"forward": 4}, evidence=ATTENTION_RESCALING),
+                 fidelity_check="edit", calls_per_case={"forward": 4}, evidence=ATTENTION_RESCALING,
+                 first_token=True),
         PlanStep("attention_sensitivity", {"target": "prediction"}, "N2", "scale attention to the media down and up",
-                 fidelity_check="edit", calls_per_case={"forward": 4}, evidence=ATTENTION_RESCALING))),
+                 fidelity_check="edit", calls_per_case={"forward": 4}, evidence=ATTENTION_RESCALING,
+                 first_token=True))),
     Layer("N3", "N", "asked to describe the media first, does the answer start to follow it", (
         _describe("N3", "describe the media, then answer"),)),
     Layer("U1", "U", "is the answer that moves close to a tie", (
@@ -127,16 +129,16 @@ LAYERS: tuple[Layer, ...] = (
     Layer("S1", "S", "which image regions the answer margin depends on (no reference regions: "
                      "concentration only, not 'mislocalised')", (
         PlanStep("gradcam", {"target": "prediction"}, "S1", "gradient x activation map of the answer margin",
-                 calls_per_case={"backward": 1}, evidence=RELEVANCE_MAP),
+                 calls_per_case={"backward": 1}, evidence=RELEVANCE_MAP, first_token=True),
         PlanStep("generic_attention", {"target": "prediction"}, "S1", "attention relevance of the answer margin",
-                 fidelity_check="edit", calls_per_case={"backward": 1}, evidence=RELEVANCE_MAP))),
+                 fidelity_check="edit", calls_per_case={"backward": 1}, evidence=RELEVANCE_MAP, first_token=True))),
     Layer("S2", "S", "is the case's own question word readable off the media tokens", (), served_by=("embed_lens",)),
     Layer("S3", "S", "how early in the stack the answer was readable", (
         PlanStep("tuned_lens", {}, "S3", "fitted per-layer readout of the answer position (translators "
                  "fit once on a fixed set of EXPLORE cases)", calls_per_case={"forward": 1},
-                 evidence=LAYER_READOUT),
+                 evidence=LAYER_READOUT, first_token=True),
         PlanStep("layer_contrast", {}, "S3", "early-vs-late layer contrast at the answer position",
-                 calls_per_case={"forward": 1}, evidence=LAYER_READOUT)),
+                 calls_per_case={"forward": 1}, evidence=LAYER_READOUT, first_token=True)),
         served_by=("patchscope",)),
     Layer("X1", "X", "with the media removed instead of swapped, does the answer change "
                      "(a different intervention: it does not test N)", (

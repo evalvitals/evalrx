@@ -6,6 +6,153 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — `--reason-first`: Stage 0 can ask for the reasoning before the answer
+
+A task's own prompt asks for the answer alone ("Answer with only the option letter."),
+and Stage 0 then measures what the model answers in one token. On the four PuzzleVQA
+answer-type scenes Qwen3.5-9B is 0.443 correct that way (1270 test questions, greedy);
+asked to reason first it is 0.588 under a 1024-token cap, with 35% of the outputs
+unfinished, and 0.761 under 4096 tokens with 6% unfinished. Its thinking mode under
+4096 tokens is 0.576 with 38% unfinished. Most of what a triage run on those scenes
+diagnosed was the missing room to reason.
+
+`--reason-first` (off by default) puts "First think through the problem step by step,
+then answer the question." before every question and gives the outputs at least 4096
+tokens (`--max-new-tokens` overrides): `tasks.reason_first(task)` returns the task
+with `reason_first=True`, `short_answer=False` and that cap, and `build_cases` writes
+the instruction into every prompt, so Stage 0 and every step that re-asks a case use
+it. With it:
+
+- Stage 0 counts each output's tokens against the cap on a local model and records
+  `finish_reason` (`length` at `cap − 1` tokens or more) and `output_tokens` per case,
+  `n_at_cap` per pool. The H route's truncation fields read that count (provenance
+  `token_count`); a short-answer task's `stop` is still the host's assumption, and a
+  free-form task without the flag still falls back on the text's shape.
+- A letter or yes/no task that declares no output contract gets the one of its kind,
+  each case with its own options. On the stored reason-first outputs of the four
+  scenes the output audits flagged 128 of 1188 finished outputs without it (the
+  generic extractor takes the last line of the reasoning for the answer) and 46 with
+  it; all 82 outputs at the cap fire as truncated either way.
+- Triage steps that read the answer at the first generated token (`PlanStep.first_token`:
+  `attention_knockout`, `causal_trace`, `attention_temperature`,
+  `attention_sensitivity`, `gradcam`, `generic_attention`, `patchscope`, `tuned_lens`,
+  `layer_contrast`) are `not_applicable` and cost nothing: after a reason-first prompt
+  that token starts the reasoning. `run_triage` and `validate` take `answer_first`
+  (default `True`); the report's settings record it.
+- The media swap compares answers, not text. `modality_ablation` takes `answer_fn`
+  (`(case, output) -> answer key`); the host passes the task's under the flag. Without
+  it the analyzer compares the first 48 characters of the two outputs, which for a
+  reasoned output is how the reasoning opens: on a first run the base "answers" of the
+  N check read "we are given a visual puzzle with two rows of sh…". With it a case
+  whose unablated output commits to no readable answer is not ablated, and an ablated
+  output that commits to none gets `ablation_<slot>_unreadable` and no
+  `grounded_in_<slot>` (N stays untested for it, with that reason).
+- The rewording step runs without the wrapper that ends on "Answer:" (`ANSWER_CUED`
+  in the controller: `question_frame`). After a reason-first prompt that cue makes the
+  model answer at once (6 of 16 outputs of a first run were one letter), so an answer
+  that moves under it compares a reasoned answer with an unreasoned one, not two
+  wordings. The baseline and `instruction_frame` are left.
+- A step's per-call output cap is raised to the host's when the host's is larger
+  (the describe-first step's 256 tokens under a 4096-token run).
+- Re-sampling draws a case's samples in one batch. `self_consistency` takes `batched`
+  (off by default: one `generate` call per sample, so a seeded case draws the same
+  samples whatever the backend's batch size); the host sets it under the flag, where
+  each sample is a full reasoned output. Batched, a rerun draws the same samples only
+  while the backend splits the batch the same way.
+
+The triage's model identity carries `prompt_template` only under the flag, and no
+default changed: a run without the flag measures what it measured. It does not read
+every earlier observation back, because an action's identity includes a hash of its
+analyzer's module: `modality_ablation` and `self_consistency` changed here, so a run
+resumed on an earlier ledger measures those two steps again (same settings, same
+readings up to the model's own run-to-run variation). The describe-first step on a
+task whose own cap is above 256 tokens (GSM8K, HotpotQA, CHAIR) now runs under the
+task's cap, which is a new action there. Not done: reading the white-box steps at the position where a
+reasoned output commits to its answer (it needs the model's own reasoning fed back
+as a prefix, which no backend takes yet). Not checked under the flag: the follow-ups
+`format_sensitivity` (its own letter parser reads the last capital letter, which on an
+output cut at the cap may be a letter of the reasoning) and `self_consistency` at ten
+samples. Cost: every re-asking step pays the reasoning again. One generation at a
+time, 5 samples of 8 cases took 49 to 69 minutes on Qwen3.5-9B against 7 minutes for
+the swap; batched, the same two chunks took 14 and 21 minutes (a batch runs until its
+longest sample ends, so the saving is about 3.3x, not 5x).
+
+### Fixed — the linear-layer self-check no longer refuses on bf16 rounding
+
+On a hybrid stack the edit-free self-check re-runs every linear-attention layer on
+the sequence without the media tokens and requires the outputs before the first
+media token to match the real ones within `fidelity_rtol` (1%) of the largest
+value. The re-run is the same computation on a shorter sequence, so it matches to
+rounding, and in bf16 rounding is close to that tolerance: 8 significant bits
+make one spacing 0.39–0.78% of the value, and 1% is 1.3–2.6 spacings. On
+Qwen3.5-9B one POPE case read 1.25% (3 spacings at one layer, a prefix of 4
+tokens), `attention_knockout` reported `unfaithful`, and a triage run dropped the
+step for the whole sample; the same eight cases in float32 read 1e-6 to 6e-6 and
+give the same margins. Qwen3.5-2B stayed under 0.5% in ~2800 checks, so no
+earlier result changes.
+
+A layer now passes when its largest difference is within `fidelity_rtol` of the
+largest prefix output **or** within `LINEAR_SPACINGS` (4) spacings of the output
+dtype at that value (`analyzers/_internals/linear_mix.py`: `spacing`,
+`prefix_matches`). In bf16 that is 1.6–3.1%; in float16 and float32 four spacings
+are below 1% and `fidelity_rtol` decides as before. The tap check on the softmax
+layers is unchanged. The verdict adds `linear_prefix_max_spacings` (per case and
+worst) and `linear_spacings`. Because `analyzers/_internals` is part of every
+tool's version, the action identities of all analyzers change: a run resumed on
+this code measures again instead of reading an older ledger back.
+
+### Changed — the triage scheduler finishes an exploration: it completes it, or closes it
+
+Exploration drew, at every decision, among all the targets that fitted its share:
+the completion of a step it had already begun on a route and a target it had not
+started were alike, and nothing ended an exploration that found nothing. A begun
+step needs cases before its reading can leave its band and the value takes it
+over, and a run could stop with several explorations begun and none completed: on
+PlotQA a step measured on 16 of a route's 90 cases was left there, and its
+reading is one that runs which happened to complete it found and validated.
+
+Two rules replace the draw over everything. *A begun exploration comes first*:
+while the completion of one fits the share, the draw is among the completions
+that fit, and a new target starts only when none does. *An exploration that has
+looked enough is closed*: every reading of the step is measured on at least 8 of
+the route's FAIL cases (all of them on a smaller route) and none is promising —
+its 95% interval, narrowed from the cases measured to the route's size around
+twice the difference seen, would still not lie outside its band
+(`scoring.looked_enough`, `EXPLORE_MIN_FAIL`, `EXPLORE_STRETCH`). A closed
+exploration is no target any more and its share goes to the next one; it opens
+again if the route grows enough to change the projection. Decisions list it under
+`explore_filtered` with the reason `looked enough: ...`, and the stop record now
+carries `explore_targets` and `explore_filtered` too: what exploration was left
+with.
+
+The first rule alone moved the loss instead of removing it (the share went to the
+first step begun, whatever it showed, and later targets never started). The
+closing rule is a projection and not a fixed number of cases because readings
+that were later validated first left their band anywhere between 4 and 40 FAIL
+cases on three scenes' stored ledgers: a fixed depth that saved a third of the
+cases on steps with nothing to find closed 6 of those 17 readings, and the
+projection closed 2. Its two constants were chosen on those ledgers. The share
+itself, the targets and the stop are unchanged. The scoring version is `score-7`.
+
+### Added — fixed prices for the triage scheduler (`--triage-cost-table`)
+
+The scored scheduler priced a candidate from the seconds its own run had
+measured, and gave exploration a share of the measured spending. Two runs of one
+configuration could therefore order their follow-ups differently when their
+timings differed, and freeze different readings. `--triage-cost-table table.json`
+(`run_triage(cost_table=CostTable.load(...))`) gives it fixed prices instead:
+`{"axis": "wall_sec", "steps": {"<step key>": {"per_case": <s>, "fixed": <s>}}}`.
+`per_case` is a step's price per case; `fixed` is a one-time price it pays with
+its first action of a run, so a tuned-lens fit is no longer spread over the
+cases of its first chunk. With a table the scheduler prices every candidate,
+and counts what the evidence and exploration have spent, at the table's prices,
+and reads no measured time when it decides; a step the table does not list gets
+the table's median price per case. Budgets are still checked against the
+measured spending. The report records the table (`cost_table`), each decision's
+`cost_basis`, and the evidence at the table's prices beside what it measured
+(`cost.table`). Without a table nothing changes, and the report says its
+decisions were priced from measured costs. The scoring version is `score-6`.
+
 ### Added — held-out confirmation that respects groups
 
 Rows cut from one underlying item (frames of a clip, one prompt answered by

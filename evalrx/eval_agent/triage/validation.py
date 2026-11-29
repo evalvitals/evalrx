@@ -512,7 +512,7 @@ def validate(model: Any, discovery: "CaseBatch", validation: "CaseBatch", famili
              reports: dict[str, dict[str, Any]], *, out_dir: "str | Path", model_identity: dict[str, Any],
              bundle: "PartitionBundle | None" = None, seed: int = 0, stratum: str = "gold",
              host_assumed_finish: bool = False, answer_contract: bool = False, n_needs_counterfactual: bool = False,
-             task_kind: "str | None" = None, answer_fn: Any = None, agree_fn: Any = None,
+             answer_first: bool = True, task_kind: "str | None" = None, answer_fn: Any = None, agree_fn: Any = None,
              analyzer_kwargs: "dict[str, dict[str, Any]] | None" = None, price_fn: Any = None,
              per_call_generation: bool = True, chunk: int = 8, budget_sec: float = 0.0,
              battery: "tuple[PlanStep, ...] | None" = None, layers: "tuple[Layer, ...]" = LAYERS,
@@ -569,7 +569,7 @@ def validate(model: Any, discovery: "CaseBatch", validation: "CaseBatch", famili
                                                          "role": "validation"},
                extras=extras, task_kind=task_kind, budget_sec=budget_sec, price_fn=price_fn,
                run_logger=run_logger, say=say, per_call_generation=per_call_generation, chunk=chunk,
-               answer_keyed=commits_to_answers(validation, answer_fn))
+               answer_keyed=commits_to_answers(validation, answer_fn), answer_first=answer_first)
     n_fail = sum(1 for c in validation if getattr(getattr(c, "label", None), "value", None) == "fail")
     sample, draw = matched_sample(validation, n_fail, seed=seed, stratum=stratum)
     for step in battery:
