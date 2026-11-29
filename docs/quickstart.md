@@ -1,6 +1,7 @@
-# Quickstart
+# Workflows and API Examples
 
-This page shows the common ways to run EvalRX.
+New to EvalRX? Start with the [evaluation-log Quickstart](getting_started.md).
+This page keeps the advanced workflows and Python API examples.
 
 ## Bring Your Own Model
 

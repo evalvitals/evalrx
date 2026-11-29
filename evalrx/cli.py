@@ -60,6 +60,53 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     return run_args(args)
 
 
+def _add_demo(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    demo = sub.add_parser(
+        "demo",
+        help="Analyze a packaged VLM evaluation sample with held-out confirmation.",
+        description=(
+            "Run the default evaluation-log workflow on 120 packaged real VLM rows. "
+            "No subject model or GPU is required; the selected coding-agent CLI must "
+            "be installed and authenticated separately."
+        ),
+    )
+    demo.add_argument(
+        "--backend", "--coder-provider", dest="coder_provider", default="codex",
+        choices=["antigravity", "codex", "claude_code", "opencode", "gemini_cli", "kimi_cli"],
+        help="Local CLI coding-agent backend (default: codex).",
+    )
+    demo.add_argument("--model", "--coder-model", dest="coder_model", default="")
+    demo.add_argument("--coder-binary", default="", help="Explicit path to the CLI binary.")
+    demo.add_argument("--out", default="evalrx_demo_output", help="Demo output directory.")
+    demo.add_argument("--timeout-sec", type=int, default=900)
+    demo.add_argument("--max-attempts", type=int, default=2)
+    demo.add_argument(
+        "--serve-report", action="store_true",
+        help="Open the generated static HTML report in a browser when done.",
+    )
+    demo.add_argument(
+        "--no-narrate", dest="narrate", action="store_false", default=True,
+        help="Do not print live per-stage narration.",
+    )
+    demo.set_defaults(handler=_demo)
+
+
+def _demo(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    from evalrx.analysis.demo import run_demo
+    from evalrx.analysis.narration import TerminalNarrator
+
+    return run_demo(
+        out=args.out,
+        coder_provider=args.coder_provider,
+        coder_model=args.coder_model,
+        coder_binary=args.coder_binary,
+        timeout_sec=args.timeout_sec,
+        max_attempts=args.max_attempts,
+        open_report=args.serve_report,
+        progress_sink=TerminalNarrator() if args.narrate else None,
+    )
+
+
 def _add_explore(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     explore = sub.add_parser(
         "explore",
@@ -483,7 +530,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="command")
     for add_command in (
-        _add_run, _add_explore, _add_run_codebase, _add_serve, _add_report,
+        _add_run, _add_demo, _add_explore, _add_run_codebase, _add_serve, _add_report,
         _add_publish_report, _add_export_langfuse, _add_backfill_langfuse,
     ):
         add_command(sub)

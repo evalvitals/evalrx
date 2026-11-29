@@ -61,7 +61,7 @@ bundled with the package.
 
 | Job | Commands |
 |---|---|
-| **Produce** a run — evaluate a model or analyze results/code | [`run`](#evalrx-run), [`explore`](#evalrx-explore), [`run-codebase`](#evalrx-run-codebase) |
+| **Produce** a run — evaluate a model or analyze results/code | [`run`](#evalrx-run), [`demo`](#evalrx-demo), [`explore`](#evalrx-explore), [`run-codebase`](#evalrx-run-codebase) |
 | **View or export** a finished run — everything below reads a run directory, none of them re-run the model | [`serve`](#evalrx-serve), [`report`](#evalrx-report), [`publish-report`](#evalrx-publish-report), [`dashboard`](#evalrx-dashboard-deprecated), [`export-langfuse`](#evalrx-export-langfuse), [`backfill-langfuse`](#evalrx-backfill-langfuse) |
 
 A "run directory" is either an `explore` output (`exploratory_report.json` +
@@ -81,6 +81,33 @@ actually confuses people, because two of them sound like the same thing:
 
 `serve`/`report`/`publish-report` all take `--source {auto,local,langfuse}` +
 `--trace-id`: point them at a Langfuse trace instead of a local directory.
+
+## `evalrx demo`
+
+Run the default evaluation-log workflow on a packaged sample of 120 real VLM
+evaluation rows. The command supplies the question, outcome and group columns,
+a 40% held-out split, and held-out confirmation. No subject model, images, model
+weights, or GPU are required. The selected coding-agent CLI must be installed
+and authenticated separately and may incur provider charges.
+
+```bash
+evalrx demo --backend codex --serve-report
+```
+
+The output defaults to `evalrx_demo_output/`, including a portable
+`report.html` and `confirm_report.json`. The sample is outcome-balanced for
+teaching, not a reproduction of benchmark results. See the
+[Quickstart](getting_started.md) for a guided reading of the report.
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `--backend` (`--coder-provider`) | `codex` | Coding-agent CLI; the same choices as `explore`. |
+| `--model` (`--coder-model`) | backend default | Model name passed to the coding agent. |
+| `--coder-binary` | auto-detect | Explicit path to the CLI executable. |
+| `--out` | `evalrx_demo_output` | Output directory. |
+| `--timeout-sec` / `--max-attempts` | `900` / `2` | Per-attempt timeout and repair-retry budget. |
+| `--serve-report` | off | Open the generated static HTML report. |
+| `--no-narrate` | off | Disable live terminal narration. |
 
 ## `evalrx explore`
 

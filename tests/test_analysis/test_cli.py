@@ -106,6 +106,65 @@ def test_langfuse_report_source_materializes_a_cache(monkeypatch, tmp_path):
     assert captured["run_dir"] == str(tmp_path)
 
 
+def test_demo_dispatch_uses_packaged_records_and_heldout(monkeypatch, tmp_path):
+    import json
+    from pathlib import Path
+
+    import evalrx.analysis.demo as demo_mod
+
+    captured = {}
+
+    def _fake_run_explore(path, **kwargs):
+        rows = [json.loads(line) for line in Path(path).read_text().splitlines()]
+        captured.update(path=path, rows=rows, **kwargs)
+        return 0
+
+    monkeypatch.setattr(demo_mod, "run_explore", _fake_run_explore)
+    out = tmp_path / "demo-output"
+    assert main(["demo", "--backend", "codex", "--out", str(out), "--serve-report"]) == 0
+
+    assert len(captured["rows"]) == 120
+    assert {row["outcome"] for row in captured["rows"]} == {"FAIL", "PASS"}
+    assert captured["out"] == str(out)
+    assert captured["outcome_col"] == "outcome"
+    assert captured["group_col"] == "image_id"
+    assert captured["holdout_frac"] == 0.4
+    assert captured["holdout_confirm"] is True
+    assert captured["open_report"] is True
+    assert captured["coder_provider"] == "codex"
+    assert "confounds" in captured["question"]
+    assert captured["data_card"]["extraction"]
+
+
+def test_demo_no_narrate_disables_terminal_sink(monkeypatch):
+    import evalrx.analysis.demo as demo_mod
+
+    captured = {}
+    monkeypatch.setattr(
+        demo_mod, "run_explore", lambda path, **kwargs: captured.update(kwargs) or 0,
+    )
+    assert main(["demo", "--no-narrate"]) == 0
+    assert captured["progress_sink"] is None
+
+
+def test_packaged_demo_records_support_grouped_heldout_split():
+    import json
+    from importlib.resources import as_file, files
+
+    from evalrx.analysis.holdout import split_records
+
+    resource = files("evalrx.agent_assets").joinpath("demo/records.jsonl")
+    with as_file(resource) as path:
+        with open(path, encoding="utf-8") as handle:
+            rows = [json.loads(line) for line in handle]
+    explore, holdout = split_records(
+        rows, 0.4, seed=0, outcome_col="outcome", group_col="image_id",
+    )
+    assert holdout is not None
+    assert (len(explore), len(holdout)) == (72, 48)
+    assert {row["image_id"] for row in explore}.isdisjoint(row["image_id"] for row in holdout)
+
+
 def test_top_level_explore_holdout_dispatch(monkeypatch):
     import evalrx.cli as cli_mod
 
