@@ -205,7 +205,12 @@ def test_a_write_narrower_than_the_site_state_is_refused(inkling):
 
 
 def test_a_batched_patch_writes_one_site_state_per_row(deep):
-    """What ``patchscope`` does: each row of one forward gets another step's state."""
+    """What ``patchscope`` does: each row of one forward gets another step's state.
+
+    A row is compared with the same patch made in a forward of its own. A batch of five
+    and a batch of one round differently in float32 (about 1e-5 on these logits, with or
+    without a patch), so the comparison allows 1e-3; the patches move the logits by more
+    than 1, and by more than 1 from one another."""
     module = deep._hf[0]
     plan = decoder_stack(module).plan
     _, states = _states(deep, A)
@@ -221,9 +226,14 @@ def test_a_batched_patch_writes_one_site_state_per_row(deep):
         rows = module(input_ids=ids.repeat(len(steps), 1)).logits
     with torch.no_grad():
         plain = module(input_ids=ids).logits[0]
+
+    def gap(a, b) -> float:
+        return float((a - b).abs().max())
+
     for row, single in enumerate(singles):
-        assert torch.allclose(rows[row], single, atol=1e-5), steps[row]
-        assert float((single - plain).abs().max()) > 1e-3
+        assert gap(rows[row], single) < 1e-3, steps[row]
+        assert gap(single, plain) > 1.0, steps[row]
+        assert all(gap(rows[row], other) > 1.0 for i, other in enumerate(singles) if i != row), steps[row]
 
 
 # -- gradients ---------------------------------------------------------------------------------
