@@ -27,10 +27,10 @@ model, not by a black-box / white-box label.
 | [Patching](#patching) | `patching/` | 7 | 0 |
 | [Geometry](#geometry) | `geometry/` | 2 | 0 |
 | [Weights](#weights) | `weights/` | 3 | 0 |
-| [Routing](#routing) | `routing/` | 1 | 0 |
+| [Routing](#routing) | `routing/` | 3 | 0 |
 | [Reasoning](#reasoning) | `reasoning/` | 7 | 0 |
 | [Agent](#agent) | `agent/` | 7 | 0 |
-| **Total** | | **61** | **2** |
+| **Total** | | **63** | **2** |
 <!-- END GENERATED -->
 
 How to read the columns:
@@ -295,7 +295,7 @@ repetition loops.
 tokens to (`ROUTING`: a local model whose spec locates the router, `is_moe` with
 `ModulePaths.router`). A hook on each layer's router reads its scores and the
 experts it chose, per execution step, so a looped layer is read once per pass.
-Nothing is edited.
+The read edits nothing.
 
 `router_usage` describes the choices: how evenly a layer's experts are used, the
 weight of a token's strongest expert, whether media tokens and text tokens go to
@@ -305,10 +305,38 @@ token's experts a looped layer chooses again in the next pass, beside the overla
 two unrelated choices would have. It says where tokens went, not what an expert
 computes.
 
+`expert_knockout` and `routing_patching` change the choices. A hook on a router
+rewrites what it hands its layer (the experts, and the factor each one's output
+is multiplied by) for chosen execution steps and token positions, and the rest
+of the forward is recomputed. This needs a layer that takes its router's choice
+as returned, which the mixture-of-experts blocks of transformers 5 do; a layer
+that picks the experts itself from a bare linear router's scores (Qwen3-MoE on
+transformers 4) is reported as not runnable. Both analyzers check themselves on
+every case: each router's own choice written back must give the run's logits,
+and every written choice must be the one the layer's experts were called with.
+
+`expert_knockout` asks whether the answer needs the experts the router chose.
+For the answer position, the media tokens and the other prompt tokens in turn,
+and for early, middle and late layers, it switches the chosen experts off, or
+sends the tokens to the experts ranked just below the choice, and reads the
+margin of the run's answer. The first drop is how much the answer leans on what
+the routed experts write there; the second, as a share of the first, is how
+much depends on the router's exact choice.
+
+`routing_patching` asks how much of the media's effect on the answer goes
+through the routers. It corrupts the media tokens as `causal_trace` does, then
+writes the corrupted run's choices into the clean run (the share of the damage
+the choices alone do) and the clean run's into the corrupted one (the share
+they alone bring back), for all positions, the media tokens, the other prompt
+tokens and the answer position. It also reports how many of a token's experts
+the two runs share.
+
 <!-- BEGIN GENERATED: analyzers/routing -->
 | Analyzer | Key | Requires | Modality | Paper | Status |
 |---|---|---|---|---|---|
 | Router usage (mixture of experts) | `router_usage` | `ROUTING` | text + image + audio + video | — | ✓ |
+| Expert knockout (mixture of experts) | `expert_knockout` | `LOGITS` + `ROUTING` | text + image + audio + video | — | ✓ |
+| Routing patching (mixture of experts, media) | `routing_patching` | `HIDDEN_STATES` + `LOGITS` + `ROUTING` | **image** + **audio** + **video** | — | ✓ |
 <!-- END GENERATED -->
 
 ### Reasoning

@@ -246,6 +246,8 @@ _SKIPPED_REASON: dict[str, str] = {
     "pass_lens":    "needs a real looped model; see test_pass_lens.py",
     "pass_patching": "needs a real looped model; see test_pass_patching.py",
     "router_usage": "needs a live mixture-of-experts module; see test_router_usage.py",
+    "expert_knockout": "needs a live mixture-of-experts module; see test_routing_writes.py",
+    "routing_patching": "needs a live mixture-of-experts module; see test_routing_writes.py",
     # Weight-edit analyzers take the edit as a constructor argument and write it
     # into a live torch module. Their result contract runs against a model with
     # a planted defect in test_weight_edit_analyzers.py.

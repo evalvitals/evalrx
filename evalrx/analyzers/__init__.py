@@ -25,6 +25,7 @@ self-registers on import.  Categories (full tables: docs/analyzers.md):
     weights/        weight-edit structure / weight-edit audit
                     (controls + steering comparison)               — LOGITS (weights, write)
     routing/        router usage (mixture-of-experts models)       — ROUTING
+                    expert knockout / routing patching             — ROUTING (write)
     agent/          loop / ignored-obs / first-error / rubric /
                     counterfactual / reliability / tool-SHAP       — Trajectory
 

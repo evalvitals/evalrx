@@ -6,6 +6,58 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — routing writes for mixture-of-experts models: `expert_knockout`, `routing_patching`
+
+`router_usage` reads where a mixture-of-experts decoder sends its tokens. These two change
+it and read the answer again. Neither is a triage layer yet.
+
+- `_internals/routing.py`, the write side: `routing_override(model, {step: edit})` rewrites
+  what a router hands its layer (the experts, and the factor each one's output is multiplied
+  by) at chosen execution steps and token rows; everything after is recomputed. Edits:
+  `switch_off` (the chosen experts of these tokens contribute nothing), `send_to_next` (the
+  tokens go to the experts ranked just below the choice, with the same factors),
+  `force_rows` (the rows get another run's routing, from `routing_capture(..., raw=True)`)
+  and `keep_rows` (the own choice written back, the check). Every written choice is checked
+  against the tensors the layer's experts are called with (`OverrideSession.verify`).
+  It needs a layer that takes its router's choice as returned, as the transformers 5 blocks
+  of Qwen3-MoE, Qwen3.5-MoE and the Inkling 2 loop do (the three it was run on; the
+  Qwen4-Exp block has the same `gate` / `experts` calls in its source and was not run).
+  A bare linear router whose layer picks the experts itself (Qwen3-MoE on
+  transformers 4) is refused before any forward (`routing_write_gap`, and through
+  `Analyzer.config_gap` a host reports the two analyzers as not runnable there).
+- `expert_knockout` (`ROUTING` + `LOGITS`): for the answer position, the media tokens and the
+  other prompt tokens, in `n_bands` consecutive bands of the routed layer executions
+  (default 3), the chosen experts are switched off or the tokens sent to the next-best ones.
+  Per case: the margin lost either way (`ek_off_*`, `ek_next_*`), their ratio where the first
+  is at least `min_effect` (`ek_specificity_*`: how much depends on the router's exact
+  choice) and whether a re-route changes the first token (`ek_next_flips`). 2 + 2 x groups x
+  bands forwards per case.
+- `routing_patching` (`ROUTING` + `HIDDEN_STATES` + `LOGITS`, cases with media): the media
+  tokens are corrupted as in `causal_trace` (noise or a gray image); the corrupted run's
+  routing is written into the clean run (`rp_carry_*`: the share of the lost margin the
+  choices alone cost) and the clean run's into the corrupted one (`rp_restore_*`: the share
+  they alone bring back), for all positions, the media tokens, the other prompt tokens and
+  the answer position. `rp_overlap_*`: how many of a token's experts the two runs share.
+  3 forwards per case, 8 more where the corruption moves the margin by `min_effect`.
+- Both run on a looped stack (an edit names one execution of a looped layer) and check
+  themselves on every case: each router's own choice written back must give the run's
+  logits.
+- `_internals` changed, so every analyzer's tool version changed: a resumed triage measures
+  again instead of reading an older ledger back.
+- Run on Qwen3.6-35B-A3B (`qwen3.6-35b-a3b-vl`, bf16, one 80 GB card, transformers 5.24.1)
+  on 18 ChartQA cases (9 FAIL, 9 PASS): the own choice written back gave the run's logits
+  exactly on every case (max difference 0.0); on the first case, all experts off at every
+  position moved the last-position logits by up to 19.5; `expert_knockout` took 205 s (20 forwards per case),
+  `routing_patching` 171 s with 16 of 18 cases traceable; peak memory 68.0 GB. With noise on
+  the image tokens those tokens keep 8% of their experts (chance 1.7%), the other prompt
+  tokens 62%. The per-case shares are wide at this sample size (margins of 0.25 to 5.5
+  logits on bf16 logits), so the run checks the mechanism and supports no FAIL / PASS claim.
+- Tests (`tests/test_analyzers/test_routing_writes.py`, tiny Qwen3-MoE, Qwen3.5-MoE and
+  Inkling 2 loop): experts switched off against hooks that take the routed part out of the
+  block's output by hand; the next-best experts against the scores; forced rows against the
+  donor; one execution of a looped layer; a written choice that does not reach the experts;
+  the analyzers' readings against a recomputation; routers with zero weights carry nothing.
+
 ### Added — specs for Qwen3.6-35B-A3B (`qwen3.6-35b-a3b`, `qwen3.6-35b-a3b-vl`)
 
 The first mixture-of-experts model without a loop that the routing read was run on with
