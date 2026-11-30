@@ -363,7 +363,7 @@ writes `<out_dir>/manifest.json`: a list of rows
 `image` and `audio` are paths relative to the manifest, or `null`; copy the
 media under `images/` or `audio/`. `task` is the grader kind and must be one of
 `exact_or_numeric`, `multiple_choice_letter` (then set `choices`), `yes_no`,
-`short_answer_em`, `llm_graded`, `chair_caption`; the scorers are in
+`short_answer_em`, `item_sequence`, `llm_graded`, `chair_caption`; the scorers are in
 [`_common/scoring.py`](_common/scoring.py). The same contract serves every
 modality, which is what lets one `build_cases` / `score_case` run all three.
 Return a small summary dict (row counts, paths) for the log.

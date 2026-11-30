@@ -5,8 +5,10 @@ from __future__ import annotations
 from . import (
     af_reasoning_mcq,
     audiocaps_hallu,
+    babyvision,
     chair,
     chartqa,
+    charxiv,
     gsm8k,
     hotpotqa,
     llm,
@@ -32,8 +34,9 @@ from .base import (  # noqa: F401
 )
 
 TASKS: dict[str, Task] = {}
-for _task in (chartqa.TASK, spatial457.TASK, *pope.TASKS, chair.TASK, mmau.TASK, mmsu.TASK,
-              audiocaps_hallu.TASK, af_reasoning_mcq.TASK, *llm.TASKS, hotpotqa.TASK, gsm8k.TASK):
+for _task in (chartqa.TASK, spatial457.TASK, *pope.TASKS, chair.TASK, charxiv.TASK, *babyvision.TASKS,
+              mmau.TASK, mmsu.TASK, audiocaps_hallu.TASK, af_reasoning_mcq.TASK, *llm.TASKS, hotpotqa.TASK,
+              gsm8k.TASK):
     TASKS[_task.name] = _task
 
 DEFAULT_TASK = {"vlm": "chartqa", "llm": "bbh_causal_judgement", "alm": "mmau"}

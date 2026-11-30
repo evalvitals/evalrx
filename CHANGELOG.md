@@ -6,6 +6,26 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — vision reasoning datasets: `charxiv_rq`, `babyvision_choice`, `babyvision_blank`
+
+- `charxiv_rq`: the reasoning question of each of the 1,000 charts of the CharXiv validation
+  split, with the benchmark's answer instruction for the question's answer type.
+- `babyvision_choice` (135 questions, 2 to 6 options) and `babyvision_blank` (253 fill-in
+  questions): BabyVision, split by answer kind because a task has one. The data is the archive
+  of the benchmark's GitHub repository at a fixed commit, checked against its SHA-256.
+- Task kind `item_sequence` for answers that are a short sequence of items (a grid position, a
+  list, a set of pairings): `(4,7)` = `Row 4 Column 7`, pairings in any order, every other
+  list in the gold's order. `exact_or_numeric` reads `(1,12)` and `(11,2)` as the number 112.
+- Each manifest holds the whole dataset in a seeded order; `--limit N` is a seeded sample.
+- All three ask for the answer alone and are scored by rule. Both benchmarks have a model
+  judge every answer, so accuracies here are lower than published ones and not comparable.
+- Measured with Qwen3.6-35B-A3B (direct answers, greedy, thinking off, eager attention, one
+  80 GB GPU): `charxiv_rq` 533 of 1,000; `babyvision_choice` 58 of 135 (a uniform guess gets
+  29%); `babyvision_blank` 27 of 238, the other 15 (the largest images) ran out of memory.
+- The request for the answer alone had to rule out an explanation: after "Answer with only
+  the final answer." 269 of the 1,000 CharXiv outputs, 52 of the 135 BabyVision choice outputs
+  and 37 of the 238 fill-in outputs were reasoning cut at the token cap.
+
 ### Added — routing writes for mixture-of-experts models: `expert_knockout`, `routing_patching`
 
 `router_usage` reads where a mixture-of-experts decoder sends its tokens. These two change
