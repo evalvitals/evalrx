@@ -239,5 +239,5 @@ def test_hf_local_gives_the_capability_to_the_specs_that_locate_a_router():
     routed = {spec.key for spec in specs if not spec.api_only
               and Capability.ROUTING in compose(spec, "hf_local", RuntimeConfig()).capabilities}
     assert routed == {spec.key for spec in specs if not spec.api_only and spec.is_moe and spec.module_paths.router}
-    assert {"tml-d24-varloop", "inkling-2-mini", "qwen3-30b-a3b"} <= routed
+    assert {"tml-d24-varloop", "inkling-2-mini", "qwen3-30b-a3b", "qwen3.6-35b-a3b", "qwen3.6-35b-a3b-vl"} <= routed
     assert "qwen3.5-2b" not in routed and "dory1.0-4b" not in routed

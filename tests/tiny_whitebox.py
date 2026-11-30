@@ -13,6 +13,8 @@ Hybrid stacks (softmax + gated-delta-rule linear attention):
 
 * ``"qwen3_5"`` — a real Qwen3.5 VLM; needs transformers 5 (skipped on 4.x,
   see :data:`HAS_QWEN3_5`);
+* ``"qwen3_5_moe"`` — the same stack with a mixture of experts in every layer
+  (Qwen3.6-35B-A3B's class; transformers 5, see :data:`HAS_QWEN3_5_MOE`);
 * ``"qwen3_next"`` — the same layer kinds as a text-only model (transformers
   4.57+): an image is represented by its 16 placeholder tokens with no pixels,
   which is all the analyzers' position logic needs.
@@ -35,9 +37,10 @@ A looped stack:
   also leaves the next one a block state. Not in :data:`LOOPED_FAMILIES`; the
   tests of the block-state carry ask for it by name.
 
-Mixture-of-experts stacks (:data:`MOE_FAMILIES`): ``"inkling2_loop"`` and
-``"qwen3_moe"`` (a plain Qwen3-MoE text model, 8 experts, 2 per token). Their
-handles carry ``Capability.ROUTING`` and the router's path, as ``hf_local``
+Mixture-of-experts stacks (:data:`MOE_FAMILIES`): ``"inkling2_loop"``,
+``"qwen3_moe"`` (a plain Qwen3-MoE text model, 8 experts, 2 per token) and
+``"qwen3_5_moe"`` (8 experts, 2 per token, plus the shared expert every token
+passes). Their handles carry ``Capability.ROUTING`` and the router's path, as ``hf_local``
 does for a spec with ``is_moe``.
 
 Images are 16×16 PIL images: 8×8 patches of 2 px, merged 2×2 → 16 image tokens.
@@ -69,13 +72,16 @@ TOKENS_SIDE = GRID // MERGE     # 4 merged tokens per side → 16 image tokens
 
 HAS_QWEN3_5 = hasattr(transformers, "Qwen3_5ForConditionalGeneration")
 #: Families whose stack mixes softmax and linear attention.
-HYBRID_FAMILIES = ("qwen3_next",) + (("qwen3_5",) if HAS_QWEN3_5 else ())
+HAS_QWEN3_5_MOE = hasattr(transformers, "Qwen3_5MoeForConditionalGeneration")
+HYBRID_FAMILIES = (("qwen3_next",) + (("qwen3_5",) if HAS_QWEN3_5 else ())
+                   + (("qwen3_5_moe",) if HAS_QWEN3_5_MOE else ()))
 HAS_DORY = hasattr(transformers, "DoryForCausalLM")
 HAS_INKLING_LOOP = hasattr(transformers, "Inkling2LoopForCausalLM")
 #: Families whose stack loops over a block of its layers.
 LOOPED_FAMILIES = (("dory",) if HAS_DORY else ()) + (("inkling2_loop",) if HAS_INKLING_LOOP else ())
 #: Families whose layers route each token to a few of several experts.
-MOE_FAMILIES = ("qwen3_moe",) + (("inkling2_loop",) if HAS_INKLING_LOOP else ())
+MOE_FAMILIES = (("qwen3_moe",) + (("qwen3_5_moe",) if HAS_QWEN3_5_MOE else ())
+                + (("inkling2_loop",) if HAS_INKLING_LOOP else ()))
 #: Families without a vision tower: images enter as placeholder tokens only.
 TEXT_ONLY_FAMILIES = ("qwen3_next", "dory", "inkling2_loop", "qwen3_moe")
 #: The tiny Dory's loop layout, as the registered spec declares it.
@@ -125,7 +131,7 @@ def _build(family: str) -> Any:
                                               "mrope_interleaved": True})
         cfg = transformers.Qwen3VLConfig(vision_config=vision, text_config=text, **ids)
         cls = transformers.Qwen3VLForConditionalGeneration
-    elif family == "qwen3_5":
+    elif family in ("qwen3_5", "qwen3_5_moe"):
         vision.update(num_position_embeddings=64)
         text.update(head_dim=16, layer_types=["linear_attention", "linear_attention", "full_attention"] * 2,
                     linear_num_value_heads=4, linear_num_key_heads=2, linear_key_head_dim=8,
@@ -133,8 +139,15 @@ def _build(family: str) -> Any:
                     rope_parameters={"rope_type": "default", "rope_theta": 10000.0,
                                      "mrope_section": [2, 1, 1], "mrope_interleaved": True,
                                      "partial_rotary_factor": 0.5})
-        cfg = transformers.Qwen3_5Config(vision_config=vision, text_config=text, **ids)
-        cls = transformers.Qwen3_5ForConditionalGeneration
+        if family == "qwen3_5":
+            cfg = transformers.Qwen3_5Config(vision_config=vision, text_config=text, **ids)
+            cls = transformers.Qwen3_5ForConditionalGeneration
+        else:
+            del text["intermediate_size"]      # every MLP is a mixture of experts
+            text.update(moe_intermediate_size=16, shared_expert_intermediate_size=16, num_experts=8,
+                        num_experts_per_tok=2)
+            cfg = transformers.Qwen3_5MoeConfig(vision_config=vision, text_config=text, **ids)
+            cls = transformers.Qwen3_5MoeForConditionalGeneration
     elif family == "qwen3_next":
         cfg = transformers.Qwen3NextConfig(
             **text, head_dim=8, full_attention_interval=3, linear_num_value_heads=4,

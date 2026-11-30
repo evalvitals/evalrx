@@ -191,6 +191,63 @@ for _key, _repo, _n_layers in (
         ),
     ))
 
+# Qwen3.6-35B-A3B -- the Qwen3.5 hybrid stack with a mixture of experts in every layer
+# (``model_type`` qwen3_5_moe, native in transformers; loaded here with 5.24.1). One
+# checkpoint, two specs, as for Qwen3.5: the text spec loads the language tower alone
+# (``AutoModelForCausalLM`` -> ``Qwen3_5MoeForCausalLM``), ``-vl`` adds the vision tower.
+# Both were loaded on one A100 (2026-11-29, bf16, eager) and give the same next-token
+# distribution on a text prompt.
+_QWEN36_MOE_CAVEATS = (
+    "HYBRID stack: 40 layers, layer_types is [linear, linear, linear, full] x 10 "
+    "(full_attention_interval=4), so a forward returns 10 attention tensors and position "
+    "i is model layer 4i+3 -- attention_rollout composes a partial path here and must not "
+    "be read as a full-depth rollout",
+    "mixture of experts in every layer: 256 experts, 8 per token, chosen by mlp.gate "
+    "(softmax over the scores, the 8 largest, renormalised to sum to 1). Every token also "
+    "passes a shared expert (mlp.shared_expert, scaled by a sigmoid gate) that the router "
+    "does not choose, so the routing an analyzer reads (ROUTING) describes the routed part "
+    "of a layer's MLP output, not all of it. The experts are stacked Parameters "
+    "(mlp.experts.gate_up_proj / down_proj), not one module per expert",
+    "the router's scores are bf16 and tie often. On the checkpoint (4 ChartQA prompts, "
+    "47,160 token-by-layer rows) the 8th and 9th largest scores were equal on 29% of the "
+    "rows, and the 8 largest recomputed from the scores were another set than the model "
+    "chose on 17% (19% and 11% on 2 text prompts); the model's own choice was a valid top "
+    "8 on every row. Read the experts the router returns (analyzers/_internals/routing.py "
+    "does), do not recompute them from its scores",
+    "one 80 GB card holds it in bf16: 65.4 GB after the load with the vision tower, 64.6 GB "
+    "without, 66.1 GB at the peak of a forward that returns attention and hidden states for "
+    "459 tokens. A forward returns 10 attention maps (16 heads), 41 hidden states and 40 "
+    "routed steps. A full triage of the -vl spec ran on that card (ChartQA, 96 cases): the "
+    "attention tap and the patchscope passed their own checks",
+    "thinking is OFF here: the spec sends enable_thinking=False on every template render "
+    "(the template thinks unless the kwarg is false)",
+)
+for _key, _auto, _processor, _paths, _vision, _note in (
+    ("qwen3.6-35b-a3b", "AutoModelForCausalLM", "AutoTokenizer",
+     ModulePaths(decoder_layers="model.layers", router="mlp.gate", experts="mlp.experts"), None,
+     "checkpoint is Qwen3_5MoeForConditionalGeneration (vision tower + image_token_id); this "
+     "spec loads the text tower only, so no image analyzer is offered and no TokenTypeMap is "
+     "built"),
+    ("qwen3.6-35b-a3b-vl", "AutoModelForImageTextToText", "AutoProcessor",
+     ModulePaths(decoder_layers="model.language_model.layers", vision_tower="model.visual",
+                 vision_blocks="model.visual.blocks", router="mlp.gate", experts="mlp.experts"),
+     VisionSpec(image_token_id_attr="image_token_id",
+                merge_size_attr="vision_config.spatial_merge_size", grid_source="grid_thw"),
+     "same checkpoint as the text spec without the -vl suffix; this one loads the vision "
+     "tower and builds the TokenTypeMap. Its family is not in BATCHED_MULTIMODAL_FAMILIES "
+     "(batched answers were not checked against single ones), so hf_local runs one "
+     "multimodal input at a time"),
+):
+    _add(ModelSpec(
+        key=_key, family="qwen3_5_moe", model_type="qwen3_5_moe", hf_repo="Qwen/Qwen3.6-35B-A3B",
+        auto_class=_auto, processor_class=_processor,
+        min_transformers="5.24.0", is_moe=True, is_reasoning=True, tool_calling=True,
+        chat_template_kwargs={"enable_thinking": False},
+        attn_semantics=AttnSemantics.HYBRID_SPARSE,
+        module_paths=_paths, vision=_vision,
+        caveats=_QWEN36_MOE_CAVEATS + (_note,),
+    ))
+
 # ----------------------------------------------------------------------
 # VLMs (vision tower + TokenTypeMap)
 # ----------------------------------------------------------------------

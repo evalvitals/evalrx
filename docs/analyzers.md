@@ -385,6 +385,7 @@ chat template renders tools, which grants `TOOL_CALLS` on the local backend) and
 | `nemotron-3-nano-4b` | `nemotron_h` | text | reasoning | hybrid Mamba / attention stack |
 | `nemotron-3-nano-4b-fp8` | `nemotron_h` | text | reasoning | endpoint only (FP8 export) |
 | `dory1.0-4b` | `dory` | text | reasoning | looped: 8 input + 20 recurrent + 8 output layers, 1 to 4 loops; normalized GPT; black-box analyzers only for now |
+| `qwen3.6-35b-a3b` | `qwen3_5_moe` | text | MoE, reasoning, tool calling | hybrid linear / full attention stack; 256 experts, 8 per token; 65 GB BF16 (one 80 GB card) |
 <!-- END GENERATED -->
 
 ### Vision-language models
@@ -414,6 +415,7 @@ chat template renders tools, which grants `TOOL_CALLS` on the local backend) and
 | `qwen3.5-0.8b-vl` | `qwen3_5` | text + image | reasoning, tool calling | hybrid linear / full attention stack; smallest Qwen3.5 VLM (fast white-box checks) |
 | `inkling-2-mini` | `inkling2_loop` | text + image | MoE, reasoning | looped: layers 6 to 17 of 24, fixed at 3 passes; black-box analyzers only for now |
 | `tml-d24-varloop` | `inkling2_loop` | text + image | MoE, reasoning | looped: layers 6 to 17 of 24, 1 to 5 passes; black-box analyzers only for now |
+| `qwen3.6-35b-a3b-vl` | `qwen3_5_moe` | text + image | MoE, reasoning, tool calling | hybrid linear / full attention stack; 256 experts, 8 per token; 65 GB BF16 (one 80 GB card) |
 <!-- END GENERATED -->
 
 ### Audio and omni models

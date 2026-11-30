@@ -6,6 +6,32 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — specs for Qwen3.6-35B-A3B (`qwen3.6-35b-a3b`, `qwen3.6-35b-a3b-vl`)
+
+The first mixture-of-experts model without a loop that the routing read was run on with
+real weights. `model_type` `qwen3_5_moe`: the Qwen3.5 hybrid stack (30 linear-attention and
+10 full-attention layers) with 256 experts in every layer, 8 per token, and a shared expert
+every token passes. As for Qwen3.5 the checkpoint has two specs: the text spec loads the
+language tower alone, `-vl` adds the vision tower. Both locate the router (`mlp.gate`), so
+an `hf_local` handle has `ROUTING` and a triage of either gets the `Sr` layer.
+
+- Checked on the checkpoint with transformers 5.24.1 (bf16, eager, one 80 GB card): 65.4 GB
+  after the load with the vision tower and 64.6 GB without; a forward returns 10 attention
+  maps, 41 hidden states and 40 routed steps; the two specs give the same next-token
+  distribution on a text prompt. A full triage of the `-vl` spec ran on that card (ChartQA,
+  96 cases, 16 minutes including the load): the attention tap and the patchscope passed their
+  own checks.
+- The router's scores are bf16 and tie often: the 8th and 9th largest were equal on 29% of
+  the token-by-layer rows of four ChartQA prompts, and the 8 largest recomputed from the
+  scores were another set than the model chose on 17%. The model's choice was a valid top 8
+  on every row. `_internals/routing.py` already reads the experts the router returns; the
+  spec's caveats say why they must not be recomputed.
+- `-vl` runs one multimodal input at a time: its family (`qwen3_5_moe`) is not in
+  `BATCHED_MULTIMODAL_FAMILIES`, because batched answers were not checked against single
+  ones.
+- Tests: a tiny `qwen3_5_moe` model in `tests/tiny_whitebox.py` joins the hybrid and the
+  mixture-of-experts test families.
+
 ### Added — triage layers for `pass_lens`, `pass_patching` and `router_usage` (`rules-6`)
 
 The three analyzers were run by hand so far. They are now candidates of triage layers that
