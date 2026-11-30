@@ -128,6 +128,50 @@ class PassPatchingAnalyzer(Analyzer):
                              f"is not among the model's {list(choices)}")
         return other
 
+    def config_gap(self, model: "Model") -> "str | None":
+        """Why the donor pass count cannot be used on *model*: it is not one the model offers,
+        or the architecture gives the state entering its last pass another shape."""
+        base = model.loop_passes()
+        if base is None:
+            return f"{model!r} reports no pass count (loop_passes() is None)"
+        try:
+            other = self._donor_count(int(base), tuple(model.loop_choices()))
+        except ValueError as exc:
+            return str(exc)
+        if getattr(model, "_hf", True) is None:     # weights not loaded: asking must not load them
+            return None
+        return self._memory_gap(model, int(base), other)
+
+    def _memory_gap(self, model: "Model", base: int, other: int) -> "str | None":
+        """On a stack whose passes read messages from the previous pass (the Inkling 2 loop), a
+        first pass reads none: its state lacks that part and cannot stand in for a later
+        pass's, or take one. Read off the stack's layout, without a forward; ``None`` for a
+        model whose module cannot be inspected (the run itself then compares the shapes)."""
+        from evalrx.analyzers._internals.access import decoder_stack, torch_module
+        from evalrx.analyzers._internals.carried import carried_state
+
+        try:
+            module = torch_module(model, self.name)
+        except Exception:  # noqa: BLE001 - no local module to inspect
+            return None
+
+        def memory(passes: int) -> "int | None":
+            stack = decoder_stack(module)
+            carry = carried_state(stack)[0]
+            if carry is None or not stack.plan.looped:
+                return None
+            return carry.n_memory[stack.plan.step_of(stack.plan.loop_start, passes - 1)]
+
+        own = memory(base)
+        with model.at_loop_passes(other):
+            theirs = memory(other)
+        if own == theirs:
+            return None
+        return (f"{self.name}: the state entering the last pass holds {own} parts of the previous pass at "
+                f"{base} passes and {theirs} at {other} (donor={self.donor!r}). A pass without a previous one "
+                "reads no messages on this architecture, so its state cannot stand in for one that does; use "
+                "pass counts of 2 or more for the run and the donor.")
+
     def _run(self, model: "Model", cases: "CaseBatch") -> Result:
         import torch
 
@@ -150,6 +194,9 @@ class PassPatchingAnalyzer(Analyzer):
         plan = decoder_stack(module).plan
         if not plan.looped:
             raise ValueError(f"{self.name}: this decoder has no looped block")
+        gap = self._memory_gap(model, base, other)
+        if gap:
+            raise ValueError(gap)
         start = plan.loop_start
         offsets = layer_points(plan.loop_end - start, self.n_points)
         dst = [plan.step_of(start + offset, base - 1) for offset in offsets]

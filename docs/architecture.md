@@ -264,6 +264,12 @@ the count and the counts the checkpoint may run with (`dory1.0-4b`: 1 to 4;
   the model keeps them in its own loop (`_internals/carried.py`). A side-state
   layout the hooks do not know is refused (`Analyzer.writes_residual`). Its
   attention has per-token sinks, which the tap does not reproduce.
+- `Analyzer.config_gap(model)` says why an analyzer, configured as it is, has
+  nothing to run on a model that has every required capability (`None` by
+  default). The triage gate asks before it spends anything. `pass_patching`
+  answers for a donor pass count the model does not offer, and for a single
+  pass on Inkling 2, which reads no messages and so has a state of another
+  shape.
 
 `ModelSpec.answer_prefix` is text appended to the rendered generation prompt, for
 a chat template that has no switch to turn thinking off. The Inkling 2 loop specs

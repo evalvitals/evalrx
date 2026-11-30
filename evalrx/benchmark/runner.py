@@ -807,7 +807,7 @@ def _run_triage(args, task: T.Task, resolved: Resolved, spec, model, gen_kwargs:
     """
     from evalrx.core.capability import Capability
     from evalrx.eval_agent.triage import explore_confirm_split, run_triage
-    from evalrx.eval_agent.triage.rules import LAYERS, with_loop_layers
+    from evalrx.eval_agent.triage.rules import LAYERS, layers_for
     from evalrx.eval_agent.triage.scoring import CostTable
     from evalrx.eval_agent.triage.validation import freeze_issues, partition_bundle, validate
 
@@ -868,11 +868,12 @@ def _run_triage(args, task: T.Task, resolved: Resolved, spec, model, gen_kwargs:
                   n_needs_counterfactual=task.kind in ("yes_no", "multiple_choice_letter"),
                   task_kind=task.kind, answer_fn=T.answer_key, agree_fn=T.same_answer, analyzer_kwargs=extras, price_fn=_price_fn(spec),
                   per_call_generation=sampling is not None, chunk=int(args.triage_chunk))
-    layers = LAYERS
-    if Capability.LOOP_PASSES in (getattr(model, "capabilities", None) or ()):
-        # a looped model with a pass count to set: route S also asks whether the error
-        # survives at the other counts (every other model keeps the rules as they are)
-        layers = with_loop_layers(LAYERS)
+    # a looped model with a pass count to set gets the layers that ask about the count, a
+    # mixture of experts whose routers can be read the one that asks where its tokens go
+    # (every other model keeps the rules as they are)
+    capabilities = getattr(model, "capabilities", None) or ()
+    layers = layers_for(capabilities, LAYERS)
+    if Capability.LOOP_PASSES in capabilities:
         extras["loop_contrast"] = {"score_fn": T.score_case}
     shared["layers"] = layers
     report = run_triage(

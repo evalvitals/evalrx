@@ -7,7 +7,8 @@ outcome is typed instead of swallowed —
 * ``unsupported`` — a required capability or media slot is missing, or the model's
   architecture rules the analysis out (a looped stack it does not address, layers whose
   side state a residual patch cannot carry, attention the tap cannot act on, heads that cannot
-  be told apart); checked before
+  be told apart), or the analyzer's configuration has nothing to run on this model
+  (``Analyzer.config_gap``: a donor pass count the model does not offer); checked before
   anything runs, so no model call is spent;
 * ``unfaithful`` — the edit mechanism's own self-check failed
   (:class:`~evalrx.analyzers._internals.attn_tap.FidelityError`);
@@ -116,6 +117,11 @@ def gate(analyzer: "Analyzer", model: Any, cases: "CaseBatch") -> "str | None":
             gap = head_gap(stack)
             if gap:
                 return gap
+    ask = getattr(analyzer, "config_gap", None)
+    if callable(ask):
+        gap = ask(model)
+        if gap:
+            return gap
     slots = set(getattr(analyzer, "requires_modalities", ()) or ())
     if slots and not any(getattr(c.inputs, s, None) is not None for c in cases for s in slots):
         return f"no planned case fills a {sorted(slots)} slot"

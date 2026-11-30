@@ -135,6 +135,23 @@ def _rate(field_: str, meaning: str, band: float = 0.1) -> Metric:
 _MARGIN = ("the answer margin: the logit of the model's own first answer token minus its strongest "
            "competitor's, both fixed on the clean run")
 
+def _pass_patching_card(donor: str) -> "tuple[Metric, ...]":
+    """``pass_patching`` against a run with one pass *donor* (``fewer`` / ``more``)."""
+    other = f"with one pass {donor}"
+    share = ("share of that margin change that appears when only {} in the other run's state (cases whose "
+             "margin change is at least 1 logit)")
+    return (
+        Metric("xp_effect", f"{_MARGIN}, at the run's own pass count minus {other}; >0 = the run's count "
+                            "favours its answer more", 0.5),
+        _rate("xp_donor_flips", f"the run {other} ranks another first token first"),
+        Metric("xp_share_last", share.format("the answer position enters the last pass"), 0.1),
+        Metric("xp_share_media", share.format("the media tokens enter it"), 0.1),
+        Metric("xp_share_text", share.format("the other prompt tokens enter it"), 0.1))
+
+
+#: Shares in [0, 1] that describe a mixture-of-experts router take the band of ``el_query_sim``.
+_ROUTING_BAND = 0.02
+
 #: The readings each step's predictions may name, by step key (``PlanStep.name``).
 #: Bands are fixed before any run: 0.1 for shares of cases, 0.5 for logit
 #: margins, otherwise in the reading's own units. Steps without a card get no
@@ -185,6 +202,20 @@ CARDS: dict[str, tuple[Metric, ...]] = {
                                   "token)", 0.1),
         Metric("pass_flip_more", "the same share over the counts above the run's own (more computation per "
                                  "token)", 0.1)),
+    "pass_lens": (
+        Metric("pl_top1_flip_rate", "share of the other pass counts at which the first-ranked next token at the "
+                                    "end of the prompt is not the one at the run's own count; higher = the first "
+                                    "answer token depends on how many passes the looped block makes", 0.1),
+        Metric("pl_gain_fewer", "probability of the model's own first answer token at the best pass count below "
+                                "the run's own, minus at the run's own; >0 = fewer passes favoured this answer "
+                                "more", 0.05),
+        Metric("pl_gain_more", "the same at the best count above the run's own; >0 = more passes favour this "
+                               "answer more, it was not settled at the run's count", 0.05),
+        Metric("pl_kl_max", "largest divergence (nats) of another pass count's next-token distribution from the "
+                            "run's own; higher = the pass count changes more of what the model is about to "
+                            "say", 0.1)),
+    "pass_patching": _pass_patching_card("fewer"),
+    "pass_patching_more": _pass_patching_card("more"),
     "gradcam": (
         Metric("gc_media_grad_share", "share of gradient x activation on the media tokens (at mid depth) of "
                                       "the answer margin; low = the margin hinges on the text", 0.05),
@@ -219,6 +250,17 @@ CARDS: dict[str, tuple[Metric, ...]] = {
     "media_drop": (
         _rate("grounded_in_image", "the answer changes when the image is removed"),
         _rate("grounded_in_audio", "the answer changes when the audio is removed")),
+    # mixture-of-experts models: where the tokens are sent
+    "router_usage": (
+        Metric("ru_load_entropy", "how evenly the case's prompt tokens are spread over a layer's experts, mean "
+                                  "over the layers (1 = evenly, low = a few experts take most tokens)",
+               _ROUTING_BAND),
+        Metric("ru_top_weight", "weight of a token's strongest expert among the ones chosen for it, mean over "
+                                "tokens and layers; higher = one expert does more of the work", _ROUTING_BAND),
+        Metric("ru_media_text_js", "how differently the media tokens and the text tokens are spread over the "
+                                   "experts (0 = the same experts, 1 = disjoint)", _ROUTING_BAND),
+        Metric("ru_pass_overlap", "looped models: share of a token's experts a looped layer chooses again in "
+                                  "the next pass (1 = the same experts at every pass)", _ROUTING_BAND)),
 }
 
 

@@ -137,3 +137,24 @@ def test_the_triage_gets_the_count_in_its_identity_and_the_loop_layer_in_its_rul
     assert cell.run("--m1-policy", "triage_active") == 0
     assert "arch" not in seen["model_identity"] and seen["layers"] == LAYERS
     assert "loop_contrast" not in seen["analyzer_kwargs"]
+
+
+def test_a_looped_mixture_of_experts_also_gets_the_routing_layer(cell, monkeypatch):
+    import evalrx.eval_agent.triage as triage
+    from evalrx.core.capability import Capability
+    from evalrx.eval_agent.triage.rules import LAYERS, with_loop_layers, with_routing_layers
+
+    seen: dict = {}
+
+    def run_triage(model, explore, **kwargs):
+        seen.update(kwargs)
+        return {"summary": {}, "executions": [], "stop": {"reason": "no_candidate"}, "scheduler": "scored",
+                "code": {"tree": "x"}}
+
+    monkeypatch.setattr(triage, "run_triage", run_triage)
+    looped = LoopedFakeModel(lambda prompt, passes: "A", passes=3,
+                             capabilities={Capability.GENERATE, Capability.LOOP_PASSES, Capability.ROUTING})
+    assert cell.run("--m1-policy", "triage_active", "--loop-passes", "3", model="dory1.0-4b", backend="hf_local",
+                    model_obj=looped) == 0
+    assert seen["layers"] == with_routing_layers(with_loop_layers(LAYERS))
+    assert [x.rule_id for x in seen["layers"] if x.route == "S"][-3:] == ["Sl", "Sx", "Sr"]

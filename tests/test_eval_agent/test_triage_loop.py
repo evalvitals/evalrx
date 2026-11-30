@@ -89,11 +89,14 @@ def _follow_ups(report):
 
 def test_the_loop_layers_follow_the_last_black_box_layer_of_their_route_outside_the_default_rules():
     assert [x.rule_id for x in LAYERS if x.route == "S"] == ["Sb", "S1", "S2", "S3"]
-    assert [x.rule_id for x in with_loop_layers() if x.route == "S"] == ["Sb", "Sp", "S1", "S2", "S3"]
-    assert [x.rule_id for x in with_loop_layers() if x.route == "U"] == ["U1", "U2", "Up"]
-    assert [x for x in with_loop_layers() if x.rule_id not in ("Up", "Sp")] == list(LAYERS)
-    assert "loop_contrast" not in {s.analyzer for s in candidate_steps(LAYERS)}
-    up, sp = candidate_steps(LOOP_LAYERS)
+    # the re-ask after the black-box layers; the readout over pass counts after the one over layers
+    assert [x.rule_id for x in with_loop_layers() if x.route == "S"] == ["Sb", "Sp", "S1", "S2", "S3", "Sl", "Sx"]
+    assert [x.rule_id for x in with_loop_layers() if x.route == "U"] == ["U1", "U2", "Up", "Ul", "Ux"]
+    loop_ids = {x.rule_id for x in LOOP_LAYERS}
+    assert [x for x in with_loop_layers() if x.rule_id not in loop_ids] == list(LAYERS)
+    assert not {"loop_contrast", "pass_lens", "pass_patching"} & {s.analyzer for s in candidate_steps(LAYERS)}
+    by_rule = {x.rule_id: x.candidates for x in LOOP_LAYERS}
+    (up,), (sp,) = by_rule["Up"], by_rule["Sp"]
     # one key, so the two routes share the step's observations and its PASS controls
     assert up.name == sp.name == "loop_contrast" and up.config == sp.config == {}
     assert (up.route, sp.route) == ("Up", "Sp")

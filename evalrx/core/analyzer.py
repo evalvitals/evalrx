@@ -299,6 +299,14 @@ class Analyzer(ABC):
     # Helpers
     # ------------------------------------------------------------------
 
+    def config_gap(self, model: "Model") -> "str | None":
+        """Why this analyzer, configured as it is, has nothing to run on *model* although the
+        model has every required capability, or ``None``. Known without a forward (a pass
+        count the model does not offer, say), so a host asks before it spends anything and
+        reports the analysis as not runnable instead of failed. Only asked of a model that
+        passed the capability checks."""
+        return None
+
     def _check_capabilities(self, model: "Model") -> None:
         if not self.requires:  # capability-free (e.g. trajectory heuristics) — model may be None
             return

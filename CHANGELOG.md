@@ -6,6 +6,40 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — triage layers for `pass_lens`, `pass_patching` and `router_usage` (`rules-6`)
+
+The three analyzers were run by hand so far. They are now candidates of triage layers that
+the runner adds by the model's capabilities (`rules.layers_for`). None is part of `LAYERS`,
+for the reason the two `loop_contrast` layers are not: a layer no tool can answer still
+counts as a coverage unit.
+
+- A looped model with a pass count to set (`LOOP_PASSES`) gets four more layers, two on
+  route U and two on route S, each pair under one key so the routes share observations and
+  PASS controls:
+  - `Ul` (after `Up`) and `Sl` (after `S3`, the layer-by-layer readout) run
+    `pass_lens(target="prediction")`. Carded readings: `pl_top1_flip_rate`,
+    `pl_gain_fewer`, `pl_gain_more`, `pl_kl_max`.
+  - `Ux` and `Sx` run `pass_patching(donor="fewer")`, with `donor="more"`
+    (`pass_patching_more`) as the fallback. Carded readings: `xp_effect`,
+    `xp_donor_flips`, `xp_share_last`, `xp_share_media`, `xp_share_text`. The step's own
+    check (all positions in the donor's state give the donor's logits) is its fidelity
+    verdict; a run that fails it is `unfaithful`.
+  - Both steps read the first generated token (`first_token`), so they are not applicable
+    where outputs reason before they answer.
+- A mixture-of-experts model whose routers can be read (`ROUTING`) gets `Sr`, the last
+  layer of route S: `router_usage(n_shuffles=0)`. Carded readings: `ru_load_entropy`,
+  `ru_top_weight`, `ru_media_text_js`, `ru_pass_overlap`. This also holds for `hf_local`
+  mixture-of-experts specs that do not loop (the Qwen3-MoE family), whose route S had
+  four layers before.
+- `Analyzer.config_gap(model)`: why an analyzer, configured as it is, has nothing to run on
+  a model that has every required capability; `None` by default. The triage gate asks it
+  before anything is spent and reports the step `unsupported`. `pass_patching` answers it
+  for a donor pass count the model does not offer, and for a single-pass donor (or run) on
+  the Inkling 2 loop, whose first pass reads no messages; the second case used to raise
+  after the first case's forwards.
+- `RULES_VERSION` is `rules-6`: a report of `rules-5` is refused by the validation, as
+  after every change of the rules.
+
 ### Changed — residual writes carry the whole site state on block-state stacks (Inkling 2)
 
 An Inkling 2 layer reads more than the hidden state it is called with: the block states
