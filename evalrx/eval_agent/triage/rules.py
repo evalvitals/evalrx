@@ -48,7 +48,7 @@ from evalrx.analyzers.perturbation.prompt_contrast import _DEFAULT_STRATEGIES as
 from evalrx.eval_agent.triage.actions import PlanStep
 from evalrx.eval_agent.triage.evidence import StepEvidence
 
-RULES_VERSION = "rules-6"
+RULES_VERSION = "rules-7"
 ROUTE_ORDER = ("H", "N", "U", "S", "X")
 DESCRIBE_STRATEGIES = {"baseline": "{prompt}", "describe_first": _PROMPT_STRATEGIES["describe_first"]}
 
@@ -63,6 +63,8 @@ RELEVANCE_MAP = "relevance map of the answer margin over the media"
 LAYER_READOUT = "answer position read out layer by layer"
 PASS_READOUT = "answer position read out at every pass count"
 PASS_STATE_PATCH = "another pass count's state written into the last pass, answer margin"
+EXPERTS_REWRITTEN = "the chosen experts switched off or replaced, answer margin"
+ROUTING_EXCHANGE = "expert choices exchanged with the media-noised run, answer margin"
 
 #: Room for a description before the answer, asked per call (the task's own cap
 #: is sized for the answer alone: 16 tokens on POPE).
@@ -210,13 +212,35 @@ LOOP_LAYERS: tuple[Layer, ...] = (
 _LOOP_LAYER_AFTER = {"Up": "U2", "Sp": "Sb", "Ul": "Up", "Ux": "Ul", "Sl": "S3", "Sx": "Sl"}
 
 #: ``ROUTING_LAYERS`` are for a mixture-of-experts model whose routers can be read
-#: (``Capability.ROUTING``). The step's own FAIL-vs-PASS comparison is off (``n_shuffles=0``):
-#: it is taken over the batch, and the triage compares the per-case rows itself.
+#: (``Capability.ROUTING``), in the order read, then write. ``Sr``: the step's own FAIL-vs-PASS
+#: comparison is off (``n_shuffles=0``): it is taken over the batch, and the triage compares
+#: the per-case rows itself. ``Sk`` and ``Sw`` rewrite what the routers hand their layers and
+#: read the first answer token; the gate reports them unsupported where the routing cannot be
+#: rewritten (``Analyzer.config_gap``: a router that leaves the choice to its layer), and
+#: ``Sw`` where no case has media. Their drops are in logits of the answer margin, so a route
+#: whose FAIL cases have a smaller margin than their controls has less to lose: the cards say
+#: so, and carry the shares beside the drops.
 ROUTING_LAYERS: tuple[Layer, ...] = (
     Layer("Sr", "S", "do the stable errors send their tokens to other experts than their controls do", (
         PlanStep("router_usage", {"n_shuffles": 0}, "Sr",
                  "read which experts every layer execution sends each prompt token to",
                  calls_per_case={"forward": 1}),)),
+    Layer("Sk", "S", "does a stable error lean on the experts its tokens were sent to, and on those experts "
+                     "in particular", (
+        PlanStep("expert_knockout", {"target": "prediction"}, "Sk",
+                 "switch the chosen experts off, or send the tokens to the next-best ones, for the answer "
+                 "position, the media tokens and the other prompt tokens in early, middle and late layers",
+                 fidelity_check="patch", calls_per_case={"forward": 20}, evidence=EXPERTS_REWRITTEN,
+                 first_token=True,
+                 caveat="drops are in logits of the answer margin: a smaller margin has less to lose"),)),
+    Layer("Sw", "S", "is the media's effect on a stable error carried by which experts the tokens are sent to", (
+        PlanStep("routing_patching", {"target": "prediction"}, "Sw",
+                 "noise the media tokens, then exchange only the routers' expert choices between the clean "
+                 "and the noised run, for all positions, the media tokens, the other prompt tokens and the "
+                 "answer position",
+                 fidelity_check="patch", calls_per_case={"forward": 11}, evidence=ROUTING_EXCHANGE,
+                 first_token=True,
+                 caveat="the shares are read on the cases whose media effect is at least 1 logit"),)),
 )
 
 
@@ -233,7 +257,7 @@ def with_loop_layers(layers: "tuple[Layer, ...]" = LAYERS) -> "tuple[Layer, ...]
 
 def with_routing_layers(layers: "tuple[Layer, ...]" = LAYERS) -> "tuple[Layer, ...]":
     """*layers* with each of :data:`ROUTING_LAYERS` placed after the last layer of its route
-    (last of all when the route has none)."""
+    (last of all when the route has none), so they end the route in their own order."""
     out = list(layers)
     for layer in ROUTING_LAYERS:
         at = max((i + 1 for i, x in enumerate(out) if x.route == layer.route), default=len(out))

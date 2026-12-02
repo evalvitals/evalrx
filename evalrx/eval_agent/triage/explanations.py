@@ -261,6 +261,36 @@ CARDS: dict[str, tuple[Metric, ...]] = {
                                    "experts (0 = the same experts, 1 = disjoint)", _ROUTING_BAND),
         Metric("ru_pass_overlap", "looped models: share of a token's experts a looped layer chooses again in "
                                   "the next pass (1 = the same experts at every pass)", _ROUTING_BAND)),
+    # ... and what the answer loses when the routers' choices are rewritten
+    "expert_knockout": (
+        Metric("ek_off_last", f"{_MARGIN}, lost when the experts chosen for the answer position contribute "
+                              "nothing (mean over early, middle and late layers); higher = the answer leans more "
+                              "on what they write there. In logits: a smaller margin has less to lose", 0.5),
+        Metric("ek_off_media", "the same with the experts chosen for the media tokens switched off", 0.5),
+        Metric("ek_off_text", "the same with the experts chosen for the other prompt tokens switched off", 0.5),
+        Metric("ek_specificity_last", "margin lost when the answer position is sent to the experts its routers "
+                                      "ranked just below their choice, as a share of the margin lost with the "
+                                      "chosen experts off (cases that lose at least 1 logit with them off); near "
+                                      "0 = other experts do as well, near 1 = they are as bad as none", 0.1),
+        Metric("ek_specificity_media", "the same share for the media tokens", 0.1),
+        Metric("ek_specificity_text", "the same share for the other prompt tokens", 0.1),
+        _rate("ek_next_flips", "sending one group of tokens to the next-best experts in one band of layers "
+                               "makes the run rank another first token first")),
+    "routing_patching": (
+        Metric("rp_media_effect", f"{_MARGIN}, with the media as given minus with the media tokens noised; near "
+                                  "0 = the answer did not depend on the media", 0.5),
+        Metric("rp_overlap_media", "share of a media token's experts that the clean run and the noised run have "
+                                   "in common, mean over the media tokens and the layer executions (1 = the "
+                                   "noise does not change where they are sent)", _ROUTING_BAND),
+        Metric("rp_carry_all", "share of that margin change that appears when the media stay as given and every "
+                               "router uses the noised run's expert choices (cases whose margin change is at "
+                               "least 1 logit)", 0.1),
+        Metric("rp_carry_media", "the same share with only the media tokens' choices taken from the noised "
+                                 "run", 0.1),
+        Metric("rp_restore_all", "share of that margin change that comes back when the media stay noised and "
+                                 "every router uses the clean run's expert choices (the same cases)", 0.1),
+        Metric("rp_restore_media", "the same share with only the media tokens' choices taken from the clean "
+                                   "run", 0.1)),
 }
 
 

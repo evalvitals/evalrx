@@ -6,6 +6,38 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — triage layers for `expert_knockout` and `routing_patching` (`rules-7`)
+
+The two analyzers that rewrite a mixture-of-experts model's routing were run by hand so
+far. They are now the candidates of two layers that follow `Sr` at the end of route S, on
+a model with `ROUTING` (`rules.layers_for`); neither is part of `LAYERS`.
+
+- `Sk` runs `expert_knockout(target="prediction")`. Carded readings: `ek_off_last`,
+  `ek_off_media`, `ek_off_text` (logits of the answer margin lost with the chosen experts
+  off), `ek_specificity_last`, `ek_specificity_media`, `ek_specificity_text` (the margin
+  lost with the next-best experts as a share of that) and `ek_next_flips`.
+- `Sw` runs `routing_patching(target="prediction")` on cases with media. Carded readings:
+  `rp_media_effect`, `rp_overlap_media`, `rp_carry_all`, `rp_carry_media`,
+  `rp_restore_all`, `rp_restore_media`. Where no planned case has media the gate reports
+  it `unsupported` and nothing is spent.
+- Each step's own check (every router's own choice written back gives the run's logits) is
+  its fidelity verdict. Both read the first generated token, so they are not applicable
+  where outputs reason before they answer. Where the routing cannot be rewritten (a router
+  that leaves the choice to its layer: Qwen3-MoE on transformers 4) the gate reports them
+  `unsupported`; `Sr` still runs there.
+- The drops are in logits of the answer margin, so cases with a smaller margin have less to
+  lose. The cards say so and carry the shares beside the drops; the margin itself is not
+  carded.
+- Which models: every `hf_local` spec with `is_moe` and a router path gets the two layers
+  (the Qwen3-MoE and Qwen3.5-MoE families, the Inkling 2 loop specs, `deepseek-v3`); a
+  text-only one runs `Sk` alone. Run on real weights so far: Qwen3.6-35B-A3B and
+  TML-d24-varloop-research. Any other model keeps its layers.
+- What to expect: on the one dataset where the two were measured at scale (Qwen3.6-35B-A3B,
+  CharXiv reasoning questions answered directly, 1,000 cases) their readings did not tell
+  FAIL from PASS beyond what the first-token margin already does.
+- `RULES_VERSION` is `rules-7`: a report of `rules-6` is refused by the validation, as
+  after every change of the rules.
+
 ### Fixed — `send_to_next` names the experts the router ranks below its choice, in the order it picks in
 
 - `send_to_next` (the `next` rewrite of `expert_knockout`) took the next `top_k` experts by the
