@@ -44,6 +44,7 @@ from evalrx.analyzers.lens.tuned_lens import TunedLensAnalyzer
 from evalrx.analyzers.perturbation.context_shap import ContextShapAnalyzer
 from evalrx.analyzers.perturbation.cot_faithfulness import CoTFaithfulnessAnalyzer
 from evalrx.analyzers.perturbation.format_sensitivity import FormatSensitivityAnalyzer
+from evalrx.analyzers.perturbation.loop_contrast import LoopContrastAnalyzer
 from evalrx.analyzers.perturbation.mm_shap import MMShapAnalyzer
 from evalrx.analyzers.perturbation.modality_ablation import ModalityAblationAnalyzer
 from evalrx.analyzers.perturbation.perturbation_battery import PerturbationBattery
@@ -72,7 +73,7 @@ from evalrx.core.registry import registry
 from evalrx.core.result import Result
 from evalrx.datasets import cases_from_records
 from evalrx.wsp import TensorEdit, WeightEdit
-from tests.conftest import FakeModel
+from tests.conftest import FakeModel, LoopedFakeModel
 
 # ── shared fixtures ────────────────────────────────────────────────────────────
 
@@ -240,6 +241,13 @@ _SKIPPED_REASON: dict[str, str] = {
     "embed_lens":         "needs a live torch module; see test_intervention_analyzers.py",
     "attention_sensitivity": "needs a live torch module; see test_intervention_analyzers.py",
     "head_attribution":   "needs a live torch module; see test_intervention_analyzers.py",
+    # Read a real looped / mixture-of-experts stack (the pass count of the live config,
+    # a hook on each layer's router); their contracts run against tiny real models.
+    "pass_lens":    "needs a real looped model; see test_pass_lens.py",
+    "pass_patching": "needs a real looped model; see test_pass_patching.py",
+    "router_usage": "needs a live mixture-of-experts module; see test_router_usage.py",
+    "expert_knockout": "needs a live mixture-of-experts module; see test_routing_writes.py",
+    "routing_patching": "needs a live mixture-of-experts module; see test_routing_writes.py",
     # Weight-edit analyzers take the edit as a constructor argument and write it
     # into a live torch module. Their result contract runs against a model with
     # a planted defect in test_weight_edit_analyzers.py.
@@ -364,6 +372,8 @@ _RUNNABLE: list[tuple[Any, Any, Any]] = [
         answers=["yes"],  # repeated for every strategy call
         capabilities={Capability.GENERATE},
     ), _contrast_batch()),
+    # a looped model: the same answer at every pass count
+    (LoopContrastAnalyzer(), LoopedFakeModel(lambda prompt, passes: "yes"), _contrast_batch()),
     # text probes (2026-08)
     (SelfCheckConsistencyAnalyzer(n_samples=2), ScriptedFakeModel(
         answers=["The sky is blue today. Paris is in France."],
@@ -480,6 +490,7 @@ _EXPECTED_FINDING_KEYS: dict[str, set[str]] = {
     "pope": {"n", "unparsed", "accuracy", "precision", "recall", "f1", "yes_rate"},
     "chair": {"n", "chair_i", "chair_s"},
     "prompt_contrast": {"n_cases", "n_strategies", "n_unscored", "by_strategy"},
+    "loop_contrast": {"n_cases", "n_strategies", "n_unscored", "by_strategy", "base_passes", "passes"},
 }
 
 
@@ -666,6 +677,17 @@ def _check_chair(f: dict[str, Any]) -> None:
     assert f["chair_s"] == 0.0
 
 
+def _check_loop_contrast(f: dict[str, Any]) -> None:
+    assert f["n_cases"] == 1 and f["n_unscored"] == 0
+    # the run's own count (3) is the baseline; the four other counts are named by count
+    assert f["base_passes"] == 3 and f["n_strategies"] == 5
+    assert f["passes"] == {"baseline": 3, "p1": 1, "p2": 2, "p4": 4, "p5": 5}
+    assert set(f["by_strategy"]) == set(f["passes"])
+    # "yes" at every count satisfies the gold-yes rubric, and the answer never moves
+    assert all(set(v.values()) == {1.0} for v in f["by_strategy"].values())
+    assert f["per_case"][0]["pass_sensitivity"] == 0.0
+
+
 def _check_prompt_contrast(f: dict[str, Any]) -> None:
     assert f["n_cases"] == 1
     assert f["n_strategies"] == 3
@@ -849,6 +871,7 @@ _FINDING_INVARIANTS: dict[str, Callable[[dict[str, Any]], None]] = {
     "pope": _check_pope,
     "chair": _check_chair,
     "prompt_contrast": _check_prompt_contrast,
+    "loop_contrast": _check_loop_contrast,
     "selfcheck_consistency": _check_selfcheck,
     "format_sensitivity": _check_format_sensitivity,
     "cot_faithfulness": _check_cot_faithfulness,

@@ -32,6 +32,7 @@ from evalrx.analyzers._internals.attn_tap import (  # noqa: E402
     reweight,
 )
 from evalrx.analyzers._internals.residual import residual_hooks  # noqa: E402
+from evalrx.analyzers._internals.sites import ExecutionPlan  # noqa: E402
 from evalrx.analyzers._internals.targets import build_margin, gold_text  # noqa: E402
 from evalrx.core.capability import Capability  # noqa: E402
 from evalrx.core.case import CaseBatch, FailureCase, Inputs, Label  # noqa: E402
@@ -151,6 +152,7 @@ def test_require_fidelity_refuses_a_bypassed_layer(vlm, monkeypatch):
         stack = real(module)
         stack.attn = stack.attn + [torch.nn.Identity()]  # a layer the tap never sees
         stack.layers = list(stack.layers) + [torch.nn.Identity()]
+        stack.plan = ExecutionPlan(len(stack.layers))        # the phantom has an execution step too
         return stack
 
     monkeypatch.setattr(attn_tap, "decoder_stack", with_phantom)

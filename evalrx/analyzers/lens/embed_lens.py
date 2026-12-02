@@ -103,6 +103,8 @@ class EmbedLensAnalyzer(Analyzer):
         "image, and whether a token sits near the words the question asks about."
     )
     requires = frozenset({Capability.HIDDEN_STATES})
+    #: depths, bands and patch sites are execution steps (a layer on a plain stack)
+    execution_steps = True
     applies_to_modalities = frozenset({"image", "video", "audio"})
     requires_modalities = frozenset({"image", "video", "audio"})
     signal_docs = {
@@ -154,7 +156,8 @@ class EmbedLensAnalyzer(Analyzer):
         from evalrx.core.model import CaptureSpec
 
         module = torch_module(model, self.name)
-        n_layers = decoder_stack(module).n_layers
+        stack = decoder_stack(module)
+        n_layers = stack.n_steps                 # depth counts layer executions
         layer = resolve_attention_layer(self.layer, n_layers) % n_layers
         table = module.get_input_embeddings().weight
         tokenizer = tokenizer_of(model)
@@ -335,6 +338,7 @@ class EmbedLensAnalyzer(Analyzer):
             "top_k": self.top_k,
             "layer_used": layer,
             "n_layers": n_layers,
+            **({"execution": stack.plan.describe()} if stack.plan.looped else {}),
             "recurring_inferred": n_recurring_images >= self.min_images,
             "recurring_from": "reference" if self.reference is not None else "batch",
             "n_recurring_images": n_recurring_images,

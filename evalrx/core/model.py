@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING, Any, Callable, Protocol, TypeVar
 from evalrx.core.capability import Capability
 
 if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
+
     import torch
 
     from evalrx.core.tokentype import TokenTypeMap
@@ -229,6 +231,24 @@ class Model(ABC):
         """
         return self._each(lambda item: self.logprobs(item, **kwargs), inputs)
 
+    # ------------------------------------------------------------------
+    # Looped models (the LOOP_PASSES capability)
+    # ------------------------------------------------------------------
+
+    def loop_passes(self) -> "int | None":
+        """How many passes over its looped block this model runs now (``None``: not looped)."""
+        return None
+
+    def loop_choices(self) -> tuple[int, ...]:
+        """The pass counts this model may run with (empty: not looped)."""
+        return ()
+
+    def at_loop_passes(self, passes: int) -> "AbstractContextManager[None]":
+        """Context manager: every call inside it runs *passes* passes; the count in force
+        before is restored on exit. Only LOOP_PASSES-capable handles override this."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement at_loop_passes(); it is not LOOP_PASSES-capable."
+        )
 
     # ------------------------------------------------------------------
     # Capability checks

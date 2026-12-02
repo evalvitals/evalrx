@@ -217,6 +217,74 @@ capabilities = frozenset({Capability.GENERATE, Capability.ATTENTION})
 The registry can then list compatible analyzers for a model, and `compose(...,
 want=...)` can fail early before loading weights.
 
+### Looped models
+
+A looped transformer runs one block of its layers several times per token and
+reads the number of passes from its config at every forward. A spec declares
+this with `ModelSpec.loop`, a `LoopSpec` that names the config attribute holding
+the count and the counts the checkpoint may run with (`dory1.0-4b`: 1 to 4;
+`tml-d24-varloop`: 1 to 5; `inkling-2-mini`: fixed at 3).
+
+- `RuntimeConfig.arch["loop_passes"]` sets the count for a whole run. It is
+  checked against the spec before any weight is read.
+- A spec with more than one count grants `Capability.LOOP_PASSES`, and
+  `model.at_loop_passes(n)` is a context manager that runs the calls inside it at
+  `n` passes and then restores the count. `loop_contrast` uses it to re-ask each
+  case at every other count, and `pass_lens` to read the answer token's
+  distribution at each count (a run at `k` passes is the run's own pass `k` read
+  through the output section). `pass_patching` writes the state entering the
+  last pass of a run at another count into the run's own last pass, one group
+  of positions at a time, to see which positions carry the difference.
+- A looped forward returns one hidden state and one attention map per layer
+  execution, not per layer module, and a hook on a looped layer fires once per
+  pass. White-box reads and edits are therefore addressed by execution step:
+  step `s` is the `s`-th layer execution of a forward (`evalrx.core.execution`,
+  `ExecutionPlan`), which on a plain decoder is layer `s`. `residual_hooks`,
+  `batched_patch` and the attention tap take steps, and a looped spec's
+  `Trace.extras["execution"]` lists them (`[layer, pass]` per step).
+- A white-box analyzer runs on a looped model only when it declares
+  `execution_steps = True`. One that does not is refused there instead of
+  reading the wrong executions. All but three declare it. `head_attribution`
+  stays closed (`looped_stack_reason`): it splits the answer margin into the
+  heads' writes, and on a looped model a write of an earlier pass does not reach
+  the final residual unchanged. `opera` and `vcd` are stubs with nothing to move.
+- `mixer_hooks` (the heads' outputs, read or overwritten) takes steps too, so
+  `path_patching` names a sender by its execution (`L7@2.H3`). `causal_trace`
+  does not look for the media hand-off inside a pass before the last: each later
+  pass starts again from the state before the loop, which stays corrupted, so a
+  restore there is partial by construction.
+- A capture reads what the layer reads. At the first layer of a pass that is not
+  the previous step's output: Dory adds its input section's output back in, and
+  Inkling 2 restarts each pass from the state before the block.
+- An Inkling 2 layer also reads block states and, from the second pass on, the
+  previous pass's messages. A residual write there carries the position's whole
+  site state (hidden state, block states, what the previous pass left for the
+  messages; `residual_hooks(..., carried=True)` captures it), and the hooks
+  hand the written block states to every later layer that reads them, because
+  the model keeps them in its own loop (`_internals/carried.py`). A side-state
+  layout the hooks do not know is refused (`Analyzer.writes_residual`). Its
+  attention has per-token sinks, which the tap does not reproduce.
+- `Analyzer.config_gap(model)` says why an analyzer, configured as it is, has
+  nothing to run on a model that has every required capability (`None` by
+  default). The triage gate asks before it spends anything. `pass_patching`
+  answers for a donor pass count the model does not offer, and for a single
+  pass on Inkling 2, which reads no messages and so has a state of another
+  shape.
+
+`ModelSpec.answer_prefix` is text appended to the rendered generation prompt, for
+a chat template that has no switch to turn thinking off. The Inkling 2 loop specs
+use it to open a text message, so the model does not start with a thinking
+message. `answer_stop` names tokens that end the generation where that message
+closes; no registered spec sets it.
+
+`ModelSpec.turn` (`TurnSpec`) describes a model that writes several messages per
+turn, each closed by one token. With it `hf_local` generates to the end of the
+turn and `generate` returns the content of the last answer message, not the
+thinking messages or earlier answer messages before it. On a multi-step question
+the Inkling 2 loop model reasons inside the opened message and then writes a
+second text message with the answer alone, so the last message is the one a
+scorer should read. `logprobs` stops at the end of the first message.
+
 ### `FailureCase`
 
 `FailureCase` is the common data unit. It is meant to hold inputs, labels,

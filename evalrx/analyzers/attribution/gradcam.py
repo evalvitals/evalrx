@@ -61,6 +61,8 @@ class GradCAMAnalyzer(Analyzer):
         "gradient×input sensitivity."
     )
     requires = frozenset({Capability.GRADIENTS, Capability.LOGITS})
+    #: the layer read is an execution step (a layer on a plain stack)
+    execution_steps = True
     applies_to_modalities = frozenset({"image", "video"})
     requires_modalities = frozenset({"image", "video"})
     signal_docs = {
@@ -98,7 +100,7 @@ class GradCAMAnalyzer(Analyzer):
         from evalrx.core.model import CaptureSpec
 
         stack = decoder_stack(torch_module(model, self.name))
-        layer = resolve_attention_layer(self.layer, stack.n_layers) % stack.n_layers
+        layer = resolve_attention_layer(self.layer, stack.n_steps) % stack.n_steps
         spec = CaptureSpec(with_grad=True, to_cpu=False)
 
         per_case: list[dict[str, Any]] = []
@@ -173,7 +175,11 @@ class GradCAMAnalyzer(Analyzer):
             "n_skipped": sum(skipped.values()),
             "skip_reasons": dict(skipped),
             "layer_used": layer,
-            "n_layers": stack.n_layers,
+            "n_layers": stack.n_steps,
+            **({"execution": stack.plan.describe()} if stack.plan.looped else {}),
+            **({"_side_state": f"the layer also reads {list(stack.side_state)}: the gradient is taken with "
+                               "respect to the hidden state it is called with, one of its inputs"}
+               if stack.side_state else {}),
             "target": self.target,
             "map_shape": list(artifacts["spatial_map"].shape),
             "mean_media_grad_share": round(sum(r["gc_media_grad_share"] for r in per_case) / n, 4),

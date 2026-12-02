@@ -6,6 +6,500 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — triage layers for `expert_knockout` and `routing_patching` (`rules-7`)
+
+The two analyzers that rewrite a mixture-of-experts model's routing were run by hand so
+far. They are now the candidates of two layers that follow `Sr` at the end of route S, on
+a model with `ROUTING` (`rules.layers_for`); neither is part of `LAYERS`.
+
+- `Sk` runs `expert_knockout(target="prediction")`. Carded readings: `ek_off_last`,
+  `ek_off_media`, `ek_off_text` (logits of the answer margin lost with the chosen experts
+  off), `ek_specificity_last`, `ek_specificity_media`, `ek_specificity_text` (the margin
+  lost with the next-best experts as a share of that) and `ek_next_flips`.
+- `Sw` runs `routing_patching(target="prediction")` on cases with media. Carded readings:
+  `rp_media_effect`, `rp_overlap_media`, `rp_carry_all`, `rp_carry_media`,
+  `rp_restore_all`, `rp_restore_media`. Where no planned case has media the gate reports
+  it `unsupported` and nothing is spent.
+- Each step's own check (every router's own choice written back gives the run's logits) is
+  its fidelity verdict. Both read the first generated token, so they are not applicable
+  where outputs reason before they answer. Where the routing cannot be rewritten (a router
+  that leaves the choice to its layer: Qwen3-MoE on transformers 4) the gate reports them
+  `unsupported`; `Sr` still runs there.
+- The drops are in logits of the answer margin, so cases with a smaller margin have less to
+  lose. The cards say so and carry the shares beside the drops; the margin itself is not
+  carded.
+- Which models: every `hf_local` spec with `is_moe` and a router path gets the two layers
+  (the Qwen3-MoE and Qwen3.5-MoE families, the Inkling 2 loop specs, `deepseek-v3`); a
+  text-only one runs `Sk` alone. Run on real weights so far: Qwen3.6-35B-A3B and
+  TML-d24-varloop-research. Any other model keeps its layers.
+- What to expect: on the one dataset where the two were measured at scale (Qwen3.6-35B-A3B,
+  CharXiv reasoning questions answered directly, 1,000 cases) their readings did not tell
+  FAIL from PASS beyond what the first-token margin already does.
+- `RULES_VERSION` is `rules-7`: a report of `rules-6` is refused by the validation, as
+  after every change of the rules.
+
+### Fixed — `send_to_next` names the experts the router ranks below its choice, in the order it picks in
+
+- `send_to_next` (the `next` rewrite of `expert_knockout`) took the next `top_k` experts by the
+  scores a router returns. A router with a per-expert correction (`e_score_correction_bias`:
+  Inkling 2 loop, DeepSeek-V3) picks by its scoring function of the scores plus the
+  correction, so on such a model the tokens were sent to other experts than the ones just
+  below the choice. It now ranks by `pick_order(router, scores)`, and `RouterCall` carries
+  the router module.
+- The rebuilt order is checked at every edited row: the router's own choice has to be its
+  `top_k` (ties apart), otherwise the edit raises. A router that restricts its pick further
+  (DeepSeek-V3 picks within the best groups of experts) is refused there instead of being
+  given wrong experts.
+- What changes: `ek_next_*`, `ek_specificity_*` and `ek_next_flips` on models whose router
+  has a correction. Routers that pick by a softmax of their scores (Qwen3-MoE, Qwen3.5-MoE)
+  get the same experts as before; `off` readings, `routing_patching` and `router_usage` do
+  not use the order.
+- Measured on real weights. TML-d24-varloop-research (ChartQA, 3 passes, 26 FAIL + 26 PASS;
+  largest correction 0.98): against a second implementation with its own hooks the `next`
+  readings disagreed in 467 band values (three bands) and 156 (one band) before and in
+  none after (3,074 checks over both runs, largest difference 9.5e-5); the two rules name sets of experts that overlap 0.49
+  (Jaccard). The readings moved little: mean `ek_next_last` 3.33 to 3.36, `ek_next_media`
+  0.41 to 0.38, `ek_next_text` 1.50 to 1.47, and the answer still changes under some `next`
+  rewrite in all 52 cases. Qwen3.6-35B-A3B (CharXiv, 4 cases): every reading equal to the
+  one before.
+- The tiny Inkling 2 loop model of the tests has a correction of zero, which is why the
+  tests did not see this; the new test sets one.
+
+### Added — vision reasoning datasets: `charxiv_rq`, `babyvision_choice`, `babyvision_blank`
+
+- `charxiv_rq`: the reasoning question of each of the 1,000 charts of the CharXiv validation
+  split, with the benchmark's answer instruction for the question's answer type.
+- `babyvision_choice` (135 questions, 2 to 6 options) and `babyvision_blank` (253 fill-in
+  questions): BabyVision, split by answer kind because a task has one. The data is the archive
+  of the benchmark's GitHub repository at a fixed commit, checked against its SHA-256.
+- Task kind `item_sequence` for answers that are a short sequence of items (a grid position, a
+  list, a set of pairings): `(4,7)` = `Row 4 Column 7`, pairings in any order, every other
+  list in the gold's order. `exact_or_numeric` reads `(1,12)` and `(11,2)` as the number 112.
+- Each manifest holds the whole dataset in a seeded order; `--limit N` is a seeded sample.
+- All three ask for the answer alone and are scored by rule. Both benchmarks have a model
+  judge every answer, so accuracies here are lower than published ones and not comparable.
+- Measured with Qwen3.6-35B-A3B (direct answers, greedy, thinking off, eager attention, one
+  80 GB GPU): `charxiv_rq` 533 of 1,000; `babyvision_choice` 58 of 135 (a uniform guess gets
+  29%); `babyvision_blank` 27 of 238, the other 15 (the largest images) ran out of memory.
+- The request for the answer alone had to rule out an explanation: after "Answer with only
+  the final answer." 269 of the 1,000 CharXiv outputs, 52 of the 135 BabyVision choice outputs
+  and 37 of the 238 fill-in outputs were reasoning cut at the token cap.
+
+### Added — routing writes for mixture-of-experts models: `expert_knockout`, `routing_patching`
+
+`router_usage` reads where a mixture-of-experts decoder sends its tokens. These two change
+it and read the answer again. Neither is a triage layer yet.
+
+- `_internals/routing.py`, the write side: `routing_override(model, {step: edit})` rewrites
+  what a router hands its layer (the experts, and the factor each one's output is multiplied
+  by) at chosen execution steps and token rows; everything after is recomputed. Edits:
+  `switch_off` (the chosen experts of these tokens contribute nothing), `send_to_next` (the
+  tokens go to the experts ranked just below the choice, with the same factors),
+  `force_rows` (the rows get another run's routing, from `routing_capture(..., raw=True)`)
+  and `keep_rows` (the own choice written back, the check). Every written choice is checked
+  against the tensors the layer's experts are called with (`OverrideSession.verify`).
+  It needs a layer that takes its router's choice as returned, as the transformers 5 blocks
+  of Qwen3-MoE, Qwen3.5-MoE and the Inkling 2 loop do (the three it was run on; the
+  Qwen4-Exp block has the same `gate` / `experts` calls in its source and was not run).
+  A bare linear router whose layer picks the experts itself (Qwen3-MoE on
+  transformers 4) is refused before any forward (`routing_write_gap`, and through
+  `Analyzer.config_gap` a host reports the two analyzers as not runnable there).
+- `expert_knockout` (`ROUTING` + `LOGITS`): for the answer position, the media tokens and the
+  other prompt tokens, in `n_bands` consecutive bands of the routed layer executions
+  (default 3), the chosen experts are switched off or the tokens sent to the next-best ones.
+  Per case: the margin lost either way (`ek_off_*`, `ek_next_*`), their ratio where the first
+  is at least `min_effect` (`ek_specificity_*`: how much depends on the router's exact
+  choice) and whether a re-route changes the first token (`ek_next_flips`). 2 + 2 x groups x
+  bands forwards per case.
+- `routing_patching` (`ROUTING` + `HIDDEN_STATES` + `LOGITS`, cases with media): the media
+  tokens are corrupted as in `causal_trace` (noise or a gray image); the corrupted run's
+  routing is written into the clean run (`rp_carry_*`: the share of the lost margin the
+  choices alone cost) and the clean run's into the corrupted one (`rp_restore_*`: the share
+  they alone bring back), for all positions, the media tokens, the other prompt tokens and
+  the answer position. `rp_overlap_*`: how many of a token's experts the two runs share.
+  3 forwards per case, 8 more where the corruption moves the margin by `min_effect`.
+- Both run on a looped stack (an edit names one execution of a looped layer) and check
+  themselves on every case: each router's own choice written back must give the run's
+  logits.
+- `_internals` changed, so every analyzer's tool version changed: a resumed triage measures
+  again instead of reading an older ledger back.
+- Run on Qwen3.6-35B-A3B (`qwen3.6-35b-a3b-vl`, bf16, one 80 GB card, transformers 5.24.1)
+  on 18 ChartQA cases (9 FAIL, 9 PASS): the own choice written back gave the run's logits
+  exactly on every case (max difference 0.0); on the first case, all experts off at every
+  position moved the last-position logits by up to 19.5; `expert_knockout` took 205 s (20 forwards per case),
+  `routing_patching` 171 s with 16 of 18 cases traceable; peak memory 68.0 GB. With noise on
+  the image tokens those tokens keep 8% of their experts (chance 1.7%), the other prompt
+  tokens 62%. The per-case shares are wide at this sample size (margins of 0.25 to 5.5
+  logits on bf16 logits), so the run checks the mechanism and supports no FAIL / PASS claim.
+- Tests (`tests/test_analyzers/test_routing_writes.py`, tiny Qwen3-MoE, Qwen3.5-MoE and
+  Inkling 2 loop): experts switched off against hooks that take the routed part out of the
+  block's output by hand; the next-best experts against the scores; forced rows against the
+  donor; one execution of a looped layer; a written choice that does not reach the experts;
+  the analyzers' readings against a recomputation; routers with zero weights carry nothing.
+
+### Added — specs for Qwen3.6-35B-A3B (`qwen3.6-35b-a3b`, `qwen3.6-35b-a3b-vl`)
+
+The first mixture-of-experts model without a loop that the routing read was run on with
+real weights. `model_type` `qwen3_5_moe`: the Qwen3.5 hybrid stack (30 linear-attention and
+10 full-attention layers) with 256 experts in every layer, 8 per token, and a shared expert
+every token passes. As for Qwen3.5 the checkpoint has two specs: the text spec loads the
+language tower alone, `-vl` adds the vision tower. Both locate the router (`mlp.gate`), so
+an `hf_local` handle has `ROUTING` and a triage of either gets the `Sr` layer.
+
+- Checked on the checkpoint with transformers 5.24.1 (bf16, eager, one 80 GB card): 65.4 GB
+  after the load with the vision tower and 64.6 GB without; a forward returns 10 attention
+  maps, 41 hidden states and 40 routed steps; the two specs give the same next-token
+  distribution on a text prompt. A full triage of the `-vl` spec ran on that card (ChartQA,
+  96 cases, 16 minutes including the load): the attention tap and the patchscope passed their
+  own checks.
+- The router's scores are bf16 and tie often: the 8th and 9th largest were equal on 29% of
+  the token-by-layer rows of four ChartQA prompts, and the 8 largest recomputed from the
+  scores were another set than the model chose on 17%. The model's choice was a valid top 8
+  on every row. `_internals/routing.py` already reads the experts the router returns; the
+  spec's caveats say why they must not be recomputed.
+- `-vl` runs one multimodal input at a time: its family (`qwen3_5_moe`) is not in
+  `BATCHED_MULTIMODAL_FAMILIES`, because batched answers were not checked against single
+  ones.
+- Tests: a tiny `qwen3_5_moe` model in `tests/tiny_whitebox.py` joins the hybrid and the
+  mixture-of-experts test families.
+
+### Added — triage layers for `pass_lens`, `pass_patching` and `router_usage` (`rules-6`)
+
+The three analyzers were run by hand so far. They are now candidates of triage layers that
+the runner adds by the model's capabilities (`rules.layers_for`). None is part of `LAYERS`,
+for the reason the two `loop_contrast` layers are not: a layer no tool can answer still
+counts as a coverage unit.
+
+- A looped model with a pass count to set (`LOOP_PASSES`) gets four more layers, two on
+  route U and two on route S, each pair under one key so the routes share observations and
+  PASS controls:
+  - `Ul` (after `Up`) and `Sl` (after `S3`, the layer-by-layer readout) run
+    `pass_lens(target="prediction")`. Carded readings: `pl_top1_flip_rate`,
+    `pl_gain_fewer`, `pl_gain_more`, `pl_kl_max`.
+  - `Ux` and `Sx` run `pass_patching(donor="fewer")`, with `donor="more"`
+    (`pass_patching_more`) as the fallback. Carded readings: `xp_effect`,
+    `xp_donor_flips`, `xp_share_last`, `xp_share_media`, `xp_share_text`. The step's own
+    check (all positions in the donor's state give the donor's logits) is its fidelity
+    verdict; a run that fails it is `unfaithful`.
+  - Both steps read the first generated token (`first_token`), so they are not applicable
+    where outputs reason before they answer.
+- A mixture-of-experts model whose routers can be read (`ROUTING`) gets `Sr`, the last
+  layer of route S: `router_usage(n_shuffles=0)`. Carded readings: `ru_load_entropy`,
+  `ru_top_weight`, `ru_media_text_js`, `ru_pass_overlap`. This also holds for `hf_local`
+  mixture-of-experts specs that do not loop (the Qwen3-MoE family), whose route S had
+  four layers before.
+- `Analyzer.config_gap(model)`: why an analyzer, configured as it is, has nothing to run on
+  a model that has every required capability; `None` by default. The triage gate asks it
+  before anything is spent and reports the step `unsupported`. `pass_patching` answers it
+  for a donor pass count the model does not offer, and for a single-pass donor (or run) on
+  the Inkling 2 loop, whose first pass reads no messages; the second case used to raise
+  after the first case's forwards.
+- `RULES_VERSION` is `rules-6`: a report of `rules-5` is refused by the validation, as
+  after every change of the rules.
+
+### Changed — residual writes carry the whole site state on block-state stacks (Inkling 2)
+
+An Inkling 2 layer reads more than the hidden state it is called with: the block states
+(the hidden states that entered earlier block-boundary layers) and, from the second pass
+of the looped block on, messages read from what the previous pass left. Residual patches
+were refused there. They now write all of it.
+
+- `analyzers/_internals/carried.py`. The site state at an execution step is, per position,
+  `[hidden | block states | the previous pass's block states after its first and its last
+  hidden state]`, one tensor that is sliced and stacked like a hidden state.
+  `residual_hooks(..., carried=True)` captures it (on a plain stack it is the hidden
+  state), and a write on such a stack takes a state that wide, or one without the last
+  part, which leaves the messages alone. A narrower write is refused.
+- The model keeps the block states in a local variable of its forward and appends the
+  hidden state it holds after a boundary layer, so replacing a layer's arguments would
+  give one block state two values. The hooks sit on every layer, on the message reader and
+  on the final reader, keep the block states as the model would carry them had its
+  variable been written, and hand them to every later reader of the chain the step belongs
+  to. The messages of the rest of the pass are computed again from the written memory. As
+  on Dory, a later pass starts again from the receiving run's state before the loop.
+- Checked against the model, on two toy Inkling 2 loop stacks (tests) and on
+  TML-d24-varloop in bf16 (3 ChartQA cases, 143 to 319 tokens, 16 of the 48 steps):
+  a run's own state written back changes no logit (0.0); with noise on every embedding
+  and every position's clean state written at one step, the logits are the clean run's
+  (0.0) before the loop, in the last pass and after it, and stay 32 to 44 logits away
+  inside an earlier pass, as they should. On the toy stacks also: a write at the embedding
+  output equals the model run on those embeddings, and the gradient with respect to a
+  site state matches a finite difference of writing to it.
+- `patchscope`, `causal_trace` and `attribution_patching` capture and write site states,
+  so they run on the Inkling 2 loop specs. Nothing changes on other models. On the 26
+  ChartQA cases of a triage sample of TML-d24-varloop (3 passes): `patchscope` passes its
+  own check (0.0) and reads the run's answer late (mean first depth 0.83 of 48 steps; the
+  probability jumps at the first layer after the loop); `causal_trace` traces 23 cases,
+  restoring the media embeddings recovers 1.0 and the hand-off sits at depth 0.80 to 0.85;
+  `attribution_patching` on 6 cases passes its own exact check on 3 (pooled gap 0.31 of
+  the media effect), so its estimates are weak on this model and say so.
+- A side-state layout the hooks do not know is still refused, and the triage gate says so
+  beforehand (`Analyzer.writes_residual`).
+- `path_patching` does not run on Inkling 2: the attention has no output projection that
+  splits into heads. `Analyzer.splits_heads` (set on `path_patching` and
+  `head_attribution`) and `heads.head_gap` let the triage gate report that as unsupported
+  instead of failed.
+- A file was added to `_internals`, so every analyzer's tool version changes and entries
+  of older ledgers are measured again when read back.
+
+### Added — pass patching (looped models)
+
+- `pass_patching` (`HIDDEN_STATES` + `LOGITS` + `LOOP_PASSES`): which positions carry the
+  difference a pass count makes. The donor is the same input at another pass count
+  (`donor="fewer"`, the default: one pass fewer; `"more"`; or a count). The state entering
+  the donor's last pass is written into the run's own last pass for the answer position,
+  the media tokens and the other prompt tokens in turn, and each group's share of the
+  margin difference is reported (`xp_share_last`, `xp_share_media`, `xp_share_text`), with
+  the group that alone brings the donor's answer where the donor answers differently
+  (`xp_flip_group`). `n_points > 1` repeats the patch at layers further into the last pass.
+- With every position written the run's last pass starts from what the donor's started
+  from, so the logits must be the donor's. The analyzer checks this on every case and
+  raises `FidelityError` otherwise (`patch_fidelity`). The difference was 0.0 on Dory 1.0
+  4B (2 passes, donors 1 and 3) and on TML-d24-varloop (3 passes, donors 2 and 4).
+- On the Inkling 2 loop the state entering a pass includes what the previous pass left for
+  its messages; a first pass has none, so neither the run nor the donor can be a single
+  pass there.
+- It reads the first generated token. On the 26 ChartQA cases of TML-d24-varloop the two
+  counts differ by a logit or more on 9 cases (donor 2) and 8 (donor 4), and the donor
+  answers differently on 4. Mean shares with one pass fewer: answer position 0.25, image
+  tokens 0.15, other prompt tokens 0.29, with single cases from -1.3 to 1.2, so no group
+  carries the difference by itself. Deeper into the last pass the answer position's share
+  rises to 0.60 and the other prompt tokens' falls to 0.10. On Dory's GSM8K sample one
+  case of 14 is traceable: the first token there starts the reasoning.
+- Not part of the triage rules.
+
+### Added — pass lens (looped models) and router usage (mixture-of-experts models)
+
+Two read-only analyzers and the capability the second one needs.
+
+- `pass_lens` (`LOGITS` + `LOOP_PASSES`): the next-token distribution at the end of the
+  prompt at every pass count, one forward per count, against a target fixed at the run's
+  own count (`prediction` or `gold`). Per case: the target's probability and margin per
+  count, the first count at which it ranks first (`pl_formed_pass`), the count from which
+  it stays first (`pl_settled_pass`), the gain at the best count below and above the run's
+  (`pl_gain_fewer`, `pl_gain_more`), how often the first-ranked token moves
+  (`pl_top1_flip_rate`) and the largest shift of the distribution (`pl_kl_max`).
+  A run at `k` passes is the run's own pass `k` read through the output section: a pass
+  does not know how many follow it, and the hidden states up to the end of pass `k` are
+  equal in a `k`-pass run and in a run at the largest count (difference 0.0 on Dory 1.0 4B
+  at 1 to 4 loops and on TML-d24-varloop at 1 to 5 passes, bf16, 3 cases each).
+  It reads the first generated token, like the other lenses: where the output reasons
+  before it answers, that token starts the reasoning. On 14 GSM8K cases Dory's first token
+  is the same at every count for that reason. On the 26 ChartQA cases of a triage sample of
+  TML-d24-varloop (run at 3 passes) the gold answer's first token ranks first at some
+  count for 12 of the 13 PASS cases (for 10 of them from the first pass on) and for 3 of
+  the 13 FAIL cases; the first-ranked token moves at 35% of the other counts for FAIL
+  cases and 6% for PASS cases.
+- `Capability.ROUTING`: a mixture-of-experts decoder whose routing can be read. `hf_local`
+  grants it to a spec with `is_moe` and `ModulePaths.router` (the Qwen3-MoE, Qwen3-VL-MoE,
+  Qwen3-Omni and Inkling 2 loop specs). It counts as a stack capability, so an analyzer
+  that needs it runs on a looped model only when it addresses execution steps.
+- `analyzers/_internals/routing.py`: `routing_capture` hooks each layer's router and keeps
+  its scores, the experts it chose and their weights per execution step. The choice is the
+  model's own where the router returns it (transformers 5; the Inkling 2 loop router adds
+  a correction to the scores before it picks); a router that is a bare linear layer
+  (Qwen3-MoE on transformers 4) is read as its layer reads it, top-k of the softmax.
+- `router_usage` (`ROUTING`), in the new package `analyzers/routing/`: per case, how evenly
+  the experts are used, the share of experts used, the weight of a token's strongest
+  expert, how differently media and text tokens are routed, and on a looped model how many
+  of a token's experts a looped layer chooses again in the next pass, beside the overlap
+  of two unrelated choices. For the batch: the same per step, and the FAIL / PASS
+  difference in expert load next to the same number with the labels shuffled.
+  On the same 26 ChartQA cases of TML-d24-varloop (128 experts, 8 per token, 48 layer
+  executions): a looped layer keeps 59% of a token's experts from one pass to the next
+  (unrelated choices: 3%), media and text tokens differ by 0.36 (Jensen-Shannon, 0 to 1),
+  and FAIL and PASS cases do not differ in expert load (0.0062 against 0.0066 with shuffled
+  labels).
+- Neither is part of the triage rules.
+
+### Changed — white-box reads and edits are addressed by execution step
+
+A looped forward returns one hidden state and one attention map per layer execution (Dory:
+36 / 56 / 76 / 96 at 1 to 4 loops; TML-d24-varloop: 24 / 36 / 48 / 60 / 72 at 1 to 5
+passes), and a hook on a looped layer fires once per pass. `analyzers/_internals` indexed
+both by layer module. It now addresses execution steps: step `s` is the `s`-th layer
+execution of a forward, in the order the model runs them. On a plain decoder a step is a
+layer, so nothing changes there.
+
+- `evalrx.core.execution`: `ExecutionPlan` lists the executions (layer module, call, pass,
+  section) and is read from the live config at every use, so it follows
+  `Model.at_loop_passes`. `hf_local` leaves the spec's `LoopSpec` on the loaded module, and
+  a looped spec's `Trace.extras["execution"]` says which execution each hidden state and
+  attention map belongs to.
+- `_internals/sites.py`: `StepClock` counts a layer module's calls within one forward, so a
+  hook knows which step it is in. A looped module without the mark is caught at the first
+  forward, when a layer runs more often than the plan says.
+- `residual_hooks` / `batched_patch` take steps; `step_inputs` is new. A capture reads what
+  the layer reads: at the first layer of a pass that is not the previous step's output (Dory
+  adds its input section's output back in; Inkling restarts from the state before the
+  block). On a stack whose layers read other state besides the hidden state they are called
+  with (Inkling 2: block states, the previous pass's messages) captures work and patches
+  are refused.
+- The attention tap counts executions: an `AttentionEdit`'s `layers` are steps, `on_probs`
+  gets the step, and the fidelity check expects every execution of a softmax layer.
+- `DecoderStack` gains `plan`, `n_steps`, `step_attn`, `step_kinds`, `n_softmax_steps` and
+  `side_state`; its other lists stay indexed by layer module.
+- `Analyzer.execution_steps` (default `False`): on a looped model a white-box analyzer runs
+  only when it sets this. The others are refused there (`LoopedStackError`, the registry's
+  selection, the triage gate, the probe catalog), so an analyzer that still indexes the
+  decoder by layer module cannot report numbers read from the wrong executions.
+  `Analyzer.writes_residual` lets the triage gate say beforehand that a residual patch is
+  not possible on a stack with side state.
+- `Analyzer.taps_attention` (set on `attention_knockout`, `attention_sensitivity`,
+  `attention_temperature`, `generic_attention`): the triage gate asks the analyzer's own
+  check (`check_editable_attention`) before the run. On a model whose attention the tap
+  cannot act on (latent or unverified semantics, e.g. the Inkling 2 loop specs) the action
+  is now `unsupported` with that reason. Before, the gate let it through and the analyzer
+  raised, so the action was typed `failed`, the battery stopped after its first chunk and
+  `battery_covers_sample` was false for it.
+- Moved to execution steps (23 of the 26 white-box analyzers). Their findings carry
+  `execution` on a looped model, and `n_layers` there counts executions.
+  - Attention edits and readouts: `attention_knockout`, `attention_sensitivity`,
+    `attention_temperature` (bands are thirds of the executions), `embed_lens`,
+    `patchscope`, `gradcam` (the depth or patch site is a step), `generic_attention`
+    (relevance is propagated through the executions), `logit_lens`, `layer_contrast`,
+    `tuned_lens` (one hidden state per execution).
+  - Trace readers: `attention`, `attention_rollout`, `attention_sink`,
+    `relative_attention`, `cka`, `linear_probe`, `token_entropy`. They read the maps and
+    states in the order the forward returned them, so a layer index or a depth is one of
+    the executions. `attention_rollout` adds a note: the product follows the executions
+    and not the state a looped model carries around its block.
+  - Media patching: `causal_trace`, `attribution_patching`, `path_patching` (sites,
+    depths and senders are steps; all three declare `writes_residual`). `causal_trace`
+    does not look for the media hand-off inside a pass before the last
+    (`partial_restore_layers`): each later pass starts again from the state before the
+    loop, which stays corrupted, so a restore there is partial by construction. On the
+    toy Dory, restoring the whole clean state at the first step of the last pass gives
+    back the clean logits and at the first step of pass 1 it does not. `mixer_hooks`
+    reads and overwrites the heads' outputs by step, and `path_patching` names a sender
+    by its execution (`L7@2.H3`; `L7.H3` on a plain stack, as before).
+  - Weight edits: `weight_edit_structure`, `weight_edit_audit`,
+    `weight_edit_continuation_audit`. They act on parameters and read the model's own
+    logits. An edited weight of a looped block is used once per pass, and the steering
+    control's constant shift is now the edit's mean effect per use; the sum over the
+    passes was divided by the number of cases alone, which is the same number on a plain
+    stack.
+- Not moved (3): `head_attribution` stays closed on a looped model and says why
+  (`Analyzer.looped_stack_reason`). It splits the answer margin into the heads' writes,
+  which needs a residual stream that is the sum of those writes. Dory's layers interpolate
+  towards a normalised update on the unit sphere and the stream is normalised again before
+  each pass, and an Inkling 2 layer also reads block states, so a write of an earlier pass
+  does not reach the final residual unchanged. `head_capture` refuses a looped stack for
+  the same reason. `opera` and `vcd` are stubs that raise `NotImplementedError` on every
+  model; on a looped one they are closed with that as the reason.
+- `readout_direction` folds a head's per-token logit scale into the direction (Dory), like
+  `unembed_weight()` does for the lens readouts.
+- `HFLocalModel.unembed_weight()` folds a head's per-token logit scale into the weight
+  (Dory's `DoryLMHead`), so a lens readout `W @ norm(h)` is the head's own output. With
+  the bare weight the readout of the final state named another token than the model on
+  over half the positions of a random-init Dory.
+- `hf_local` grants `ATTENTION`, `HIDDEN_STATES`, `LOGITS` and `GRADIENTS` on a looped spec.
+- `dory1.0-4b` is `AttnSemantics.STANDARD`: on the checkpoint (eager, bf16, 1 to 4 loops)
+  the tap engages every execution and reproduces the logits exactly, and writing a step's
+  own state back changes nothing. The Inkling 2 loop specs stay `UNVERIFIED`: their
+  attention has per-token sinks, which the tap does not reproduce and refuses.
+
+- Fixed: the Inkling 2 loop specs divided the processor's image grid by
+  `vision_config.spatial_merge_size` (2), but that grid is already the grid of image
+  tokens (448 x 448 gives `[1, 12, 12]` and 144 placeholders). A trace's
+  `image_spatial_shape` was 6 x 6 and its `TokenTypeMap` placed 36 patches for 144 image
+  tokens. Neither fits 144 values, so the image maps of `relative_attention`, `gradcam`
+  and `generic_attention` came back as flat vectors and their spatial features were read
+  off a line instead of a grid. Readings that use only the image positions were not
+  affected. The specs now set no merge size.
+- Checked on the checkpoints (CPU, float32): on Dory at 2 loops a forward returns 56
+  attention maps whose rows sum to 1, and the trace readers run on them. On
+  TML-d24-varloop at 3 passes it returns 48 maps, token x token, whose mean row sum runs
+  from 0.33 to 0.92 because the per-token sinks take the rest; the readers run, the
+  three media patching analyzers are reported unsupported (block states), and
+  `head_attribution` is closed on both.
+
+Every analyzer's tool version includes `analyzers/_internals`, so ledger entries of
+white-box and black-box steps written before this change are measured again on read-back.
+
+### Changed — `exact_or_numeric` reads a number with its unit as the number
+
+Against a gold that is a number, an answer that is one number followed by its unit is
+now read as that number: `Answer: 5 pounds`, `$2 per hour`, `13 years.`,
+`4.3 billion British pounds`, and a number closed by a period (`Answer: 5.`). Before,
+all of these were FAIL labels. The task's numeric tolerance applies as before. Not read
+as a quantity: a second number (`57 and 58`, `3 out of 4`), text before the number
+(`about 5`), or a word that joins two quantities (`2 and a half hours`, `5 or more`).
+The unit is not converted or checked, since the gold names none; a gold that is text is
+matched as text. `answer_key` reads the same number, so `5 pounds` and `5` are one
+answer for the triage checks.
+
+Measured on saved outputs (greedy): Dory 1.0 4B on 128 GSM8K questions had 13 / 11 / 13
+such FAIL labels at 1 / 2 / 4 loops (accuracy 0.734 / 0.820 / 0.812 before, 0.836 /
+0.906 / 0.914 after); TML-d24-varloop on 96 ChartQA questions had 8 / 9 / 12 at 1 / 3 /
+5 passes (0.573 / 0.625 / 0.625 before, 0.656 / 0.719 / 0.750 after). No PASS label
+changed. Labels of other models on `exact_or_numeric` tasks change the same way when
+Stage 0 is run again; saved baselines keep the labels they were written with.
+
+### Added — looped transformers: three specs, the pass count as a run setting, a pass-count contrast
+
+A looped transformer runs one block of its layers several times per token and reads the
+number of passes from its config at every forward, so one loaded checkpoint answers
+with less or more computation per token. Three specs are registered (transformers
+>= 5.24). The first two were loaded and run on one A100 80 GB (7.5 GB and 49 GB in
+bf16); Inkling 2 Mini has the second one's architecture and was not loaded here:
+
+- `dory1.0-4b` (NVIDIA Nemotron-Labs Dory 1.0 4B, text): 8 input + 20 recurrent + 8
+  output layers, 1 to 4 loops, the checkpoint's own count 2.
+- `tml-d24-varloop` (Thinking Machines, text + image, MoE): layers 6 to 17 of 24 looped,
+  1 to 5 passes, the checkpoint's own count 3.
+- `inkling-2-mini`: the same architecture fixed at 3 passes.
+
+They are reached by their spec key (`--model dory1.0-4b --backend hf_local`); the size
+matrix of the released benchmark is unchanged. What comes with them:
+
+- `ModelSpec.loop` (`LoopSpec`): the config attribute that holds the pass count, the
+  counts the checkpoint may run with, and where the looped block starts and ends.
+- `RuntimeConfig.arch["loop_passes"]` / `--loop-passes N` set the count for a run. It is
+  checked against the spec before any weight is read. The run directory gets a `.p<N>`
+  suffix, and `baseline.json`, the run log and the triage's model identity record the
+  count the loaded model runs with (the checkpoint's own count when the flag is absent).
+  A spec without a loop block records nothing, so earlier identities hold.
+- `Capability.LOOP_PASSES` and `Model.at_loop_passes(n)`: a context manager that runs the
+  calls inside it at `n` passes and restores the count, also when a call raises.
+- `loop_contrast` (black-box, `GENERATE` + `LOOP_PASSES`): re-asks each case at every
+  other pass count, the run's own count again as the baseline, and scores each answer.
+  Its output has `prompt_contrast`'s shape (`by_strategy`), so the paired tests read it
+  unchanged; per case it reports `pass_sensitivity`.
+- Triage: `rules.LOOP_LAYERS` holds two layers that run `loop_contrast` under one key,
+  so the routes share its observations: `Up` for route U ("does an answer that moves
+  under re-sampling or rewording also move when the looped block makes fewer or more
+  passes") and `Sp` for route S ("does a stable error survive when the looped block
+  makes fewer or more passes"). `rules.with_loop_layers()` places each after the last
+  black-box layer of its route (`U2`, `Sb`). The benchmark runner adds them only for a
+  model with `LOOP_PASSES`. They are not in `LAYERS`: a layer no tool can answer still
+  counts as a coverage unit, so adding one for every model would change the value of
+  every candidate on the models that cannot run it. The carded readings compare FAIL cases with their
+  PASS controls: `pass_flip_rate`, `pass_flip_fewer` and `pass_flip_more`, the share of
+  the other counts (all, those below the run's, those above it) at which the answer
+  differs from the answer at the run's own count.
+- `ModelSpec.answer_prefix`: text appended to the rendered generation prompt. The
+  Inkling 2 loop template has no switch that turns thinking off (at
+  `reasoning_effort="none"` the model still writes a thinking message of 40 to 70 tokens
+  on one-line questions), so those specs open a text message in the prompt.
+  `--enable-thinking` clears the prefix. `ModelSpec.answer_stop` names tokens that end
+  the generation where that message closes; no registered spec sets it.
+- `ModelSpec.turn` (`TurnSpec`: the tokens that open a message, open an answer message's
+  content, and close a message): `hf_local` generates to the end of the turn and
+  `generate` returns the content of the last answer message. On a one-step question the
+  opened message is the answer (1 or 2 tokens) and the turn usually ends there. On a
+  multi-step question the Inkling 2 loop model reasons inside the opened message and
+  then writes a second text message with the answer alone, sometimes after a thinking
+  message. A turn cut by the output cap gives the last text message written so far, and
+  an empty answer when it holds none. `logprobs` stops at the end of the first message.
+- `inkling2_loop` joins `BATCHED_MULTIMODAL_FAMILIES`: on TML-d24-varloop-research in
+  float32, greedy, at 1, 3 and 5 passes, padded batches gave the same text as single
+  inputs on every input (12 text prompts, 4 images of one size, 4 of different sizes),
+  logprobs within 1e-5. Dory is text-only and batches like any text spec (float32:
+  identical; bfloat16: same texts, logprobs up to 0.04 apart).
+
+White-box access on a looped spec is addressed by execution step; see the entry above.
+
 ### Added — one-command evaluation-log demo
 
 `evalrx demo` runs the default explore + held-out-confirmation workflow on a

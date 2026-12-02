@@ -28,6 +28,20 @@ any media)
 or ``"gray"`` (each image replaced by a flat image of its mean colour, same size,
 so the token count and M-RoPE grid stay identical — verified per case).
 
+Sites are execution steps (:mod:`evalrx.analyzers._internals.sites`): a layer
+on a plain stack. On a looped stack a layer of the block is one site per pass,
+and a restore inside a pass before the last is partial by construction: each
+later pass starts again from the state before the loop (Dory adds the input
+section's output back in), which stays corrupted. The hand-off is therefore
+not looked for at those sites.
+
+On a stack whose layers read block states besides their hidden state (Inkling
+2) a restore writes the positions' whole site state
+(:mod:`evalrx.analyzers._internals.carried`): hidden state, block states, and
+in a pass after the first what the previous pass left for its messages. The
+restored positions then read nothing corrupted of their own for the rest of
+the pass.
+
 References:
 - Locating and Editing Factual Associations in GPT (ROME, causal tracing)
   Meng et al., NeurIPS 2022 — arXiv:2202.05262
@@ -207,6 +221,10 @@ class CausalTraceAnalyzer(Analyzer):
     requires = frozenset({Capability.HIDDEN_STATES, Capability.LOGITS})
     applies_to_modalities = frozenset({"image", "video", "audio"})
     requires_modalities = frozenset({"image", "video", "audio"})
+    #: probed sites and depths are execution steps (a layer on a plain stack)
+    execution_steps = True
+    #: the corruption and every restore overwrite the residual stream
+    writes_residual = True
     signal_docs = {
         "ct_margin_clean": ("Clean answer margin", "Logit margin of the target answer token with the media intact."),
         "ct_media_effect": ("Margin lost to corrupt media", "How much the answer margin falls when the media tokens are corrupted; near zero = the answer did not depend on the media."),
@@ -250,9 +268,13 @@ class CausalTraceAnalyzer(Analyzer):
         module = torch_module(model, self.name)
         stack = decoder_stack(module)
         mergers = deepstack_mergers(module)
-        n_layers = stack.n_layers
+        n_layers = stack.n_steps                 # sites and depths count layer executions
         points = layer_points(n_layers, self.n_points)
         mid = [p for p in points if n_layers / 3 <= p < 2 * n_layers / 3] or points
+        # Steps of a pass before the last: a later pass starts again from the state before
+        # the loop, so a media restore here leaves part of the corruption in place.
+        partial = {step.index for step in stack.plan.steps
+                   if step.loop_pass is not None and step.loop_pass < stack.plan.passes}
         spec = CaptureSpec(to_cpu=False)
 
         def margin_with(variant: "tuple[Any, dict, Any]", margin: Any, restore: "dict | None" = None) -> float:
@@ -270,7 +292,7 @@ class CausalTraceAnalyzer(Analyzer):
         slots: Counter = Counter()
         sites = sorted(set(points) | {0})
         for case in cases.stratified_head(self.max_cases):
-            with residual_hooks(model, capture={layer: None for layer in sites},
+            with residual_hooks(model, capture={layer: None for layer in sites}, carried=True,
                                 analyzer=self.name) as clean:
                 probe = model.forward(case.inputs, capture={Capability.LOGITS}, spec=spec)
             slot, media = media_positions(probe)
@@ -328,10 +350,11 @@ class CausalTraceAnalyzer(Analyzer):
                 sum(r for p, r in zip(points, media_curve) if p in mid) / len(mid), 4)
             # On DeepStack models a media restore before the last re-injection is
             # partial by construction (later injections stay corrupted), so the
-            # hand-off is only looked for from that depth on.
+            # hand-off is only looked for from that depth on; likewise not inside a
+            # pass of a looped block before the last.
             row["ct_media_handoff_frac"] = round(
                 next((d for p, d, r in zip(points, depth, media_curve)
-                      if p >= len(mergers) and r < 0.5), 1.0), 4)
+                      if p >= len(mergers) and p not in partial and r < 0.5), 1.0), 4)
             row["ct_last_rise_frac"] = round(
                 next((d for d, r in zip(depth, last_curve) if r >= 0.5), 1.0), 4)
             row["ct_last_recovery_max"] = round(max(last_curve), 4)
@@ -360,6 +383,8 @@ class CausalTraceAnalyzer(Analyzer):
             "media_slot": slots.most_common(1)[0][0] if slots else None,
             "corruption": self.corruption,
             "deepstack_layers": len(mergers),
+            **({"execution": stack.plan.describe(),
+                "partial_restore_layers": [p for p in points if p in partial]} if stack.plan.looped else {}),
             "target": self.target,
             "mean_media_effect": round(sum(r["ct_media_effect"] for r in per_case) / n, 4),
             "frac_traceable": round(len(curves) / n, 4),
@@ -377,6 +402,12 @@ class CausalTraceAnalyzer(Analyzer):
                    f"after the first {len(mergers)} layers: restoring the media before that "
                    "depth is partial because later injections stay corrupted."
                    if mergers else ".")
+                + (" This stack loops over a block of its layers: sites are layer executions, and "
+                   "a restore inside a pass before the last is partial because each later pass "
+                   "starts again from the state before the loop, which stays corrupted "
+                   "(partial_restore_layers); the hand-off is not looked for there and recovery "
+                   "at the answer position is a lower bound there."
+                   if stack.plan.looped else "")
             ),
         }
         return Result(analyzer=self.name, model=repr(model), cases=cases,

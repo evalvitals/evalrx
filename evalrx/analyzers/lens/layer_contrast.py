@@ -46,6 +46,9 @@ class LayerContrastAnalyzer(Analyzer):
 
     name = "layer_contrast"
     requires = frozenset({Capability.HIDDEN_STATES})
+    #: reads the trace's hidden states in the order the model produced them: one per layer
+    #: execution on a looped stack, where a depth is then a number of executions
+    execution_steps = True
     applies_to_modalities = frozenset({"text", "image"})
 
     pos: int
@@ -78,8 +81,10 @@ class LayerContrastAnalyzer(Analyzer):
 
         per_case: list[dict[str, Any]] = []
         n_layers = 0
+        execution = None
         for case in cases.stratified_head(self.max_cases):
             trace = model.forward(case.inputs, capture={Capability.HIDDEN_STATES})
+            execution = (trace.extras or {}).get("execution")
             hidden = trace.require(Capability.HIDDEN_STATES)  # list per layer: (seq, dim)
             n_layers = len(hidden)
             with torch.no_grad():
@@ -122,6 +127,7 @@ class LayerContrastAnalyzer(Analyzer):
         findings: dict[str, Any] = {
             "n_cases": len(per_case),
             "n_layers": n_layers,
+            **({"execution": execution} if execution else {}),
             "pos": self.pos,
             "premature_layer_window": f"[{self.skip_first_frac:.2f}L, L-1)",
             "per_case": per_case,

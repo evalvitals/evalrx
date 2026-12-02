@@ -22,6 +22,10 @@ Two things this module exists to get right:
   analyzers check every case they report on via
   :class:`~evalrx.analyzers._internals.edits.FidelityGate`; nothing is cached.
 
+Edits and records are addressed by execution step (:mod:`.sites`): on a plain
+stack a step is a layer; on a looped stack an attention module runs once per
+pass, and the tap counts its calls to know which step each one is.
+
 Edits act on the pre-softmax scores, so they compose with the causal mask:
 
 * ``block``     — attention knockout: the query cannot read the key at all
@@ -46,6 +50,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Optional, cast
 
 from evalrx.analyzers._internals.access import decoder_stack, torch_module
+from evalrx.analyzers._internals.sites import StepClock
 
 if TYPE_CHECKING:
     from evalrx.core.model import Model
@@ -60,10 +65,11 @@ _REGISTERED = False
 
 @dataclass(frozen=True)
 class AttentionEdit:
-    """One edit applied to some decoder layers' attention.
+    """One edit applied to the attention of some layer executions.
 
     ``keys`` / ``queries`` are absolute sequence positions (``queries=None`` =
-    every query row); ``layers=None`` = every decoder layer.
+    every query row); ``layers`` holds execution steps (a layer index on a plain
+    stack), ``None`` = every one.
     """
 
     kind: str
@@ -120,12 +126,22 @@ class TapState:
     """What the tap does while one ``attention_tap`` block is active."""
 
     def __init__(self, edits: Iterable[AttentionEdit], layer_of: "dict[int, int]",
-                 on_probs: "Callable[[int, Any], None] | None") -> None:
+                 on_probs: "Callable[[int, Any], None] | None", clock: "StepClock | None" = None) -> None:
         self.edits = list(edits)
         self.layer_of = layer_of
         self.on_probs = on_probs
-        self.calls: list[int] = []  # decoder-layer index of every tapped call
+        self.clock = clock
+        self.calls: list[int] = []  # execution step of every tapped call
         self._masks: dict = {}
+
+    def step_of(self, module: Any) -> "int | None":
+        """The execution step of this call of *module*; ``None`` for a module that is not
+        one of the decoder's attentions (a model may send other attentions through the
+        same interface)."""
+        layer = self.layer_of.get(id(module))
+        if layer is None:
+            return None
+        return layer if self.clock is None else self.clock.tick(layer)
 
     def _mask(self, index: int, edit: AttentionEdit, q_len: int, k_len: int, device: Any) -> Any:
         """(q_len, k_len) bool: which score cells *edit* touches."""
@@ -237,9 +253,9 @@ def _tap_attention(module: Any, query: Any, key: Any, value: Any, attention_mask
         else:
             scores = scores + mask
 
-    layer = state.layer_of.get(id(module)) if state is not None else None
+    layer = state.step_of(module) if state is not None else None
     if layer is not None:
-        tap = cast(TapState, state)  # layer is only resolved from a live state
+        tap = cast(TapState, state)  # the step is only resolved from a live state
         tap.calls.append(layer)
         scores = tap.edit_scores(layer, scores)
     probs = nn.functional.softmax(scores, dim=-1, dtype=torch.float32).to(query.dtype)
@@ -287,9 +303,9 @@ def attention_tap(
 ) -> Iterator[TapState]:
     """Route the decoder's attention through the tap for the duration of the block.
 
-    ``on_probs(layer, probs)`` sees each layer's (edited) attention weights,
-    shape ``(batch, heads, q, k)``, still attached to the autograd graph when
-    the forward runs with gradients.
+    ``on_probs(step, probs)`` sees the (edited) attention weights of each layer
+    execution, shape ``(batch, heads, q, k)``, still attached to the autograd
+    graph when the forward runs with gradients.
     """
     module = torch_module(model, analyzer)
     stack = decoder_stack(module)
@@ -306,13 +322,15 @@ def attention_tap(
         raise ValueError(f"{analyzer}: no config found on the decoder attention modules")
 
     layer_of = {id(a): i for i, a in enumerate(stack.attn) if a is not None}
-    state = TapState(edits, layer_of, on_probs)
+    clock = StepClock(stack.plan, stack.parent)
+    state = TapState(edits, layer_of, on_probs, clock)
     saved = [(cfg, _get_impl(cfg)) for cfg in configs]
     _ACTIVE.append(state)
     try:
         for cfg, _ in saved:
             _set_impl(cfg, TAP_NAME)
-        yield state
+        with clock:
+            yield state
     finally:
         for cfg, impl in saved:
             _set_impl(cfg, impl)
@@ -321,10 +339,11 @@ def attention_tap(
 
 def check_fidelity(model: "Model", inputs: Any, *, rtol: float = 1e-2,
                    analyzer: str = "attention tap", base: Any = None) -> "dict[str, Any]":
-    """Does an edit-free tap engage on every attention layer and reproduce the logits on *inputs*?
+    """Does an edit-free tap engage on every attention execution and reproduce the logits on *inputs*?
 
     Measured on this input every call (not cached): the tapped forward must
-    engage every softmax layer, stay within ``rtol`` of the largest native
+    engage every execution of a softmax layer (one per layer on a plain stack,
+    one per pass for a layer of a looped block), stay within ``rtol`` of the largest native
     logit at the last position, and keep the native top-1. *base* — the native
     logits of this same input, when the caller already has them — saves the
     native forward.
@@ -334,7 +353,7 @@ def check_fidelity(model: "Model", inputs: Any, *, rtol: float = 1e-2,
     module = torch_module(model, analyzer)
     stack = decoder_stack(module)
     native = tuple(str(_get_impl(getattr(a, "config", None))) for a in stack.attn if a is not None)
-    n_attn = sum(a is not None for a in stack.attn)
+    n_attn = stack.n_softmax_steps
     if base is None:
         base = model.forward(inputs, capture={Capability.LOGITS}).require(Capability.LOGITS)
     with attention_tap(model, analyzer=analyzer) as state:

@@ -3,6 +3,7 @@
 from evalrx.analyzers.perturbation.context_shap import ContextShapAnalyzer
 from evalrx.analyzers.perturbation.cot_faithfulness import CoTFaithfulnessAnalyzer
 from evalrx.analyzers.perturbation.format_sensitivity import FormatSensitivityAnalyzer
+from evalrx.analyzers.perturbation.loop_contrast import LoopContrastAnalyzer
 from evalrx.analyzers.perturbation.mm_shap import MMShapAnalyzer
 from evalrx.analyzers.perturbation.modality_ablation import ModalityAblationAnalyzer
 from evalrx.analyzers.perturbation.perturbation_battery import PerturbationBattery
@@ -16,6 +17,7 @@ __all__ = [
     "MMShapAnalyzer",
     "ModalityAblationAnalyzer",
     "PromptContrastAnalyzer",
+    "LoopContrastAnalyzer",
     "FormatSensitivityAnalyzer",
     "CoTFaithfulnessAnalyzer",
     "ContextShapAnalyzer",

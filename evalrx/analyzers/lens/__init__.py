@@ -6,8 +6,9 @@ from evalrx.analyzers.lens.embed_lens import EmbedLensAnalyzer
 from evalrx.analyzers.lens.head_attribution import HeadAttributionAnalyzer
 from evalrx.analyzers.lens.layer_contrast import LayerContrastAnalyzer
 from evalrx.analyzers.lens.logit_lens import LogitLensAnalyzer
+from evalrx.analyzers.lens.pass_lens import PassLensAnalyzer
 from evalrx.analyzers.lens.patchscope import PatchscopeAnalyzer
 from evalrx.analyzers.lens.tuned_lens import TunedLensAnalyzer
 
 __all__ = ["LogitLensAnalyzer", "TunedLensAnalyzer", "LayerContrastAnalyzer", "HeadAttributionAnalyzer",
-           "PatchscopeAnalyzer", "EmbedLensAnalyzer"]
+           "PatchscopeAnalyzer", "EmbedLensAnalyzer", "PassLensAnalyzer"]

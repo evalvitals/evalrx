@@ -29,9 +29,21 @@ class Capability(str, Enum):
     EMBEDDINGS = "embeddings"       # input/output embedding vectors
     ACTIVATIONS = "activations"     # arbitrary hooked module activations
     GRADIENTS = "gradients"         # input/parameter gradients (saliency)
+    #: A looped model whose number of passes over the shared block can be set per
+    #: call (``Model.at_loop_passes``): the same weights answer with less or more
+    #: computation per token.
+    LOOP_PASSES = "loop_passes"
+    #: A mixture-of-experts decoder whose routing can be read: which experts each layer
+    #: execution sent each token to (``analyzers/_internals/routing.py``).
+    ROUTING = "routing"
 
     def __repr__(self) -> str:  # pragma: no cover - cosmetic
         return f"Capability.{self.name}"
+
+
+#: Capabilities through which an analysis reads or edits the decoder layer by layer.
+STACK_CAPABILITIES = frozenset({Capability.ATTENTION, Capability.HIDDEN_STATES, Capability.LOGITS,
+                                Capability.GRADIENTS, Capability.ROUTING})
 
 
 class CapabilityError(RuntimeError):
@@ -53,3 +65,15 @@ class CapabilityError(RuntimeError):
             f"This analysis requires a model that provides them "
             f"(typically a white-box / locally-deployed model)."
         )
+
+
+class LoopedStackError(CapabilityError):
+    """Raised when a white-box analysis that indexes the decoder by layer module is run on
+    a model that loops over a block of its layers (see ``Analyzer.execution_steps``)."""
+
+    def __init__(self, analyzer: str, model: str, reason: str) -> None:
+        RuntimeError.__init__(self, f"Analyzer '{analyzer}' cannot run on model '{model}': {reason}.")
+        self.analyzer = analyzer
+        self.model = model
+        self.missing = frozenset()
+        self.reason = reason

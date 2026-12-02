@@ -28,6 +28,13 @@ and total shares of the top-k set patched together, the screen's agreement,
 and on hybrids how much of the direct effect runs through linear-attention
 heads. Across cases: which heads recur as the media's direct carriers.
 
+On a looped stack a head runs once per pass and each of its executions is a
+sender of its own (``L7@2.H3``: layer 7, pass 2, head 3); "layer" in the
+findings then counts layer executions. The exact patches hold on any stack.
+The screen assumes the heads' writes add up to the final residual, which a
+looped model's state carried around the block breaks, so expect a lower
+``pp_screen_spearman`` there and prefer ``top_k=0``.
+
 References:
 - Interpretability in the Wild: a Circuit for Indirect Object Identification in
   GPT-2 small — Wang et al., ICLR 2023 — arXiv:2211.00593
@@ -51,8 +58,9 @@ if TYPE_CHECKING:
     from evalrx.core.model import Model
 
 
-def head_name(layer: int, head: int) -> str:
-    return f"L{layer}.H{head}"
+def head_name(layer: "int | str", head: int) -> str:
+    """``L7.H3``; *layer* may be an execution step's label (``L7@2``)."""
+    return f"{layer}.H{head}" if isinstance(layer, str) else f"L{layer}.H{head}"
 
 
 def sender_inputs(base: "dict[int, Any]", donor: "dict[int, Any]", senders: "list[tuple[int, int]]",
@@ -123,6 +131,12 @@ class PathPatchingAnalyzer(Analyzer):
     requires = frozenset({Capability.HIDDEN_STATES, Capability.LOGITS})
     applies_to_modalities = frozenset({"image", "video", "audio"})
     requires_modalities = frozenset({"image", "video", "audio"})
+    #: senders, frozen heads and depths are addressed by execution step (a layer on a plain stack)
+    execution_steps = True
+    #: the noise corruption overwrites the embedding output
+    writes_residual = True
+    #: senders are single heads, and every other head is frozen
+    splits_heads = True
     signal_docs = {
         "pp_margin_clean": ("Clean answer margin", "Logit margin of the target answer token with the media intact."),
         "pp_media_effect": ("Margin lost to corrupt media", "How much the answer margin falls when the media tokens are corrupted; near zero = the answer did not depend on the media."),
@@ -163,6 +177,7 @@ class PathPatchingAnalyzer(Analyzer):
 
         from evalrx.analyzers._internals.access import decoder_stack, media_positions, torch_module
         from evalrx.analyzers._internals.heads import (
+            head_gap,
             mixer_hooks,
             n_heads_of,
             out_proj,
@@ -182,13 +197,18 @@ class PathPatchingAnalyzer(Analyzer):
         stack = decoder_stack(module)
         mergers = deepstack_mergers(module)
         norm, unembed = get_final_norm(module), get_unembed(module)
-        projs: list[Any] = [out_proj(m) if m is not None else None for m in stack.mixers]
-        if any(p is None for p in projs):
-            raise ValueError(f"{self.name}: some decoder layers have no recognised token mixer "
-                             "with an output projection; their heads could not be frozen.")
-        n_heads = [n_heads_of(m, p) for m, p in zip(stack.mixers, projs)]
-        n_layers = stack.n_layers
-        kinds = stack.kinds
+        gap = head_gap(stack)
+        if gap:
+            raise ValueError(f"{self.name}: {gap}.")
+        projs: list[Any] = [out_proj(m) for m in stack.mixers]
+        # Everything below is laid out by execution step: one entry per layer execution.
+        execution = stack.plan
+        n_heads_by_module = [n_heads_of(m, p) for m, p in zip(stack.mixers, projs)]
+        projs = [projs[step.layer] for step in execution.steps]
+        n_heads = [n_heads_by_module[step.layer] for step in execution.steps]
+        n_layers = stack.n_steps
+        kinds = stack.step_kinds
+        labels = execution.labels()
         all_heads = [(layer, head) for layer in range(n_layers) for head in range(n_heads[layer])]
         spec = CaptureSpec(to_cpu=False)
 
@@ -279,7 +299,7 @@ class PathPatchingAnalyzer(Analyzer):
             table: list[dict[str, Any]] = []
             for layer, head in chosen:
                 direct = share(with_senders(clean_in, donor_in, [(layer, head)], freeze=True))
-                table.append({"head": head_name(layer, head), "layer": layer, "head_index": head,
+                table.append({"head": head_name(labels[layer], head), "layer": layer, "head_index": head,
                               "kind": kinds[layer], "screen": round(screen[(layer, head)], 4),
                               "direct": round(direct, 4)})
                 screen_pairs.append((screen[(layer, head)], direct))
@@ -323,6 +343,7 @@ class PathPatchingAnalyzer(Analyzer):
             "n_layers": n_layers,
             "heads_per_layer": n_heads,
             "layer_kinds": kinds,
+            **({"execution": execution.describe()} if execution.looped else {}),
             "media_slot": slots.most_common(1)[0][0] if slots else None,
             "corruption": self.corruption,
             "top_k": self.top_k,

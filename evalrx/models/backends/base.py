@@ -64,6 +64,12 @@ class RuntimeConfig:
     #: caller got before 2026-08-21 and what a pre-formatted prompt needs. The
     #: multimodal encode path always renders the template.
     apply_chat_template: bool = False
+    #: hf_local: settings of the architecture itself that a checkpoint leaves open and
+    #: reads from its config at forward time. They change what the weights compute, so a
+    #: run records them with the model's identity. One key so far: ``"loop_passes"``, the
+    #: passes a looped model makes over its shared block (``ModelSpec.loop``); unset =
+    #: the checkpoint's own.
+    arch: dict[str, Any] = field(default_factory=dict)
     engine_kwargs: dict[str, Any] = field(default_factory=dict)   # vllm_offline LLM(**)
     client_kwargs: dict[str, Any] = field(default_factory=dict)   # api client opts (e.g. logprobs=True)
     generate_fn: Optional[Callable[..., str]] = None              # api: simple text generate

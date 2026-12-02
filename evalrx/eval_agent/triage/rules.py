@@ -48,7 +48,7 @@ from evalrx.analyzers.perturbation.prompt_contrast import _DEFAULT_STRATEGIES as
 from evalrx.eval_agent.triage.actions import PlanStep
 from evalrx.eval_agent.triage.evidence import StepEvidence
 
-RULES_VERSION = "rules-5"
+RULES_VERSION = "rules-7"
 ROUTE_ORDER = ("H", "N", "U", "S", "X")
 DESCRIBE_STRATEGIES = {"baseline": "{prompt}", "describe_first": _PROMPT_STRATEGIES["describe_first"]}
 
@@ -61,6 +61,10 @@ TOKEN_PROBABILITIES = "output-token probabilities"
 RESAMPLING = "re-sampled answers"
 RELEVANCE_MAP = "relevance map of the answer margin over the media"
 LAYER_READOUT = "answer position read out layer by layer"
+PASS_READOUT = "answer position read out at every pass count"
+PASS_STATE_PATCH = "another pass count's state written into the last pass, answer margin"
+EXPERTS_REWRITTEN = "the chosen experts switched off or replaced, answer margin"
+ROUTING_EXCHANGE = "expert choices exchanged with the media-noised run, answer margin"
 
 #: Room for a description before the answer, asked per call (the task's own cap
 #: is sized for the answer alone: 16 tokens on POPE).
@@ -147,6 +151,132 @@ LAYERS: tuple[Layer, ...] = (
         case_filter=lambda r: r["N"]["state"] == "untested",
         filter_note="X cases whose N check is missing (a case without media has N not applicable)"),
 )
+
+
+#: Layers only some architectures can answer. They are not part of ``LAYERS``: a layer no
+#: tool can answer still counts as a coverage unit, so adding one for every model would
+#: change the value of every candidate on the models that cannot run it. The host adds them
+#: by the model's capabilities (:func:`layers_for`), for the triage and its validation alike.
+#:
+#: ``LOOP_LAYERS`` are for a looped model with a pass count to set (``Capability.LOOP_PASSES``).
+def _pass_count(route: str) -> PlanStep:
+    # one key for Up and Sp: the routes share its observations (and its PASS controls)
+    return PlanStep("loop_contrast", {}, route, "re-ask at every other pass count of the looped block",
+                    calls_per_case={"generate": 5}, keep_artifacts=("outputs",), needs_answer=True,
+                    caveat="one generation per case and pass count, so on a run that samples a changed answer "
+                           "can be the sampling; 5 is the most a registered spec offers")
+
+
+def _pass_readout(route: str) -> PlanStep:
+    # one key for Ul and Sl, as above
+    return PlanStep("pass_lens", {"target": "prediction"}, route,
+                    "decode the answer position at every pass count of the looped block, through the model's "
+                    "own output layers",
+                    calls_per_case={"forward": 5}, evidence=PASS_READOUT, first_token=True,
+                    caveat="one forward per case and pass count; 5 is the most a registered spec offers")
+
+
+def _pass_patch(route: str, donor: str) -> PlanStep:
+    # one key per donor for Ux and Sx, as above. The default donor has no key of its own.
+    return PlanStep("pass_patching", {"donor": donor}, route,
+                    f"write the state that enters the last pass of a run with one pass {donor} into the run's own "
+                    "last pass, for the answer position, the media tokens and the other prompt tokens in turn",
+                    key="" if donor == "fewer" else f"pass_patching_{donor}", fidelity_check="patch",
+                    calls_per_case={"forward": 6}, evidence=PASS_STATE_PATCH, first_token=True)
+
+
+def _pass_patches(route: str) -> tuple[PlanStep, ...]:
+    # one pass fewer asks what the last pass added; where the run has no such count (it uses the
+    # lowest one, or the architecture gives a single pass a state of another shape) one pass more
+    return (_pass_patch(route, "fewer"), _pass_patch(route, "more"))
+
+
+LOOP_LAYERS: tuple[Layer, ...] = (
+    Layer("Up", "U", "does an answer that moves under re-sampling or rewording also move when the model's "
+                     "looped block makes fewer or more passes", (_pass_count("Up"),)),
+    Layer("Sp", "S", "does a stable error survive when the model's looped block makes fewer or more passes", (
+        _pass_count("Sp"),)),
+    Layer("Ul", "U", "how far the first answer token of an answer that moves shifts with the pass count, and "
+                     "whether fewer or more passes favour it", (_pass_readout("Ul"),)),
+    Layer("Ux", "U", "which positions hand the last pass what the pass count changes about an answer that moves", (
+        *_pass_patches("Ux"),)),
+    Layer("Sl", "S", "after how many passes the first token of a stable error was formed, and whether fewer "
+                     "or more passes favour it", (_pass_readout("Sl"),)),
+    Layer("Sx", "S", "which positions hand the last pass what the pass count changes about a stable error", (
+        *_pass_patches("Sx"),)),
+)
+#: The layer each loop layer follows. A re-ask costs less than a capture, so the pass-count
+#: re-ask follows the last black-box layer of its route (on route S it comes before the white-box
+#: layers). The readout over pass counts follows the readout over layers (``S3``; route U has
+#: none, so there it follows the re-ask), and the patch follows the readout.
+_LOOP_LAYER_AFTER = {"Up": "U2", "Sp": "Sb", "Ul": "Up", "Ux": "Ul", "Sl": "S3", "Sx": "Sl"}
+
+#: ``ROUTING_LAYERS`` are for a mixture-of-experts model whose routers can be read
+#: (``Capability.ROUTING``), in the order read, then write. ``Sr``: the step's own FAIL-vs-PASS
+#: comparison is off (``n_shuffles=0``): it is taken over the batch, and the triage compares
+#: the per-case rows itself. ``Sk`` and ``Sw`` rewrite what the routers hand their layers and
+#: read the first answer token; the gate reports them unsupported where the routing cannot be
+#: rewritten (``Analyzer.config_gap``: a router that leaves the choice to its layer), and
+#: ``Sw`` where no case has media. Their drops are in logits of the answer margin, so a route
+#: whose FAIL cases have a smaller margin than their controls has less to lose: the cards say
+#: so, and carry the shares beside the drops.
+ROUTING_LAYERS: tuple[Layer, ...] = (
+    Layer("Sr", "S", "do the stable errors send their tokens to other experts than their controls do", (
+        PlanStep("router_usage", {"n_shuffles": 0}, "Sr",
+                 "read which experts every layer execution sends each prompt token to",
+                 calls_per_case={"forward": 1}),)),
+    Layer("Sk", "S", "does a stable error lean on the experts its tokens were sent to, and on those experts "
+                     "in particular", (
+        PlanStep("expert_knockout", {"target": "prediction"}, "Sk",
+                 "switch the chosen experts off, or send the tokens to the next-best ones, for the answer "
+                 "position, the media tokens and the other prompt tokens in early, middle and late layers",
+                 fidelity_check="patch", calls_per_case={"forward": 20}, evidence=EXPERTS_REWRITTEN,
+                 first_token=True,
+                 caveat="drops are in logits of the answer margin: a smaller margin has less to lose"),)),
+    Layer("Sw", "S", "is the media's effect on a stable error carried by which experts the tokens are sent to", (
+        PlanStep("routing_patching", {"target": "prediction"}, "Sw",
+                 "noise the media tokens, then exchange only the routers' expert choices between the clean "
+                 "and the noised run, for all positions, the media tokens, the other prompt tokens and the "
+                 "answer position",
+                 fidelity_check="patch", calls_per_case={"forward": 11}, evidence=ROUTING_EXCHANGE,
+                 first_token=True,
+                 caveat="the shares are read on the cases whose media effect is at least 1 logit"),)),
+)
+
+
+def with_loop_layers(layers: "tuple[Layer, ...]" = LAYERS) -> "tuple[Layer, ...]":
+    """*layers* with each of :data:`LOOP_LAYERS` placed after the layer it follows
+    (``_LOOP_LAYER_AFTER``); a loop layer whose anchor is absent goes last."""
+    out = list(layers)
+    for layer in LOOP_LAYERS:
+        anchor = _LOOP_LAYER_AFTER[layer.rule_id]
+        at = next((i + 1 for i, x in enumerate(out) if x.rule_id == anchor), len(out))
+        out.insert(at, layer)
+    return tuple(out)
+
+
+def with_routing_layers(layers: "tuple[Layer, ...]" = LAYERS) -> "tuple[Layer, ...]":
+    """*layers* with each of :data:`ROUTING_LAYERS` placed after the last layer of its route
+    (last of all when the route has none), so they end the route in their own order."""
+    out = list(layers)
+    for layer in ROUTING_LAYERS:
+        at = max((i + 1 for i, x in enumerate(out) if x.route == layer.route), default=len(out))
+        out.insert(at, layer)
+    return tuple(out)
+
+
+def layers_for(capabilities: Any, layers: "tuple[Layer, ...]" = LAYERS) -> "tuple[Layer, ...]":
+    """*layers* with the layers a model of these *capabilities* can answer besides: the loop
+    layers with ``LOOP_PASSES``, the routing layers with ``ROUTING``. Any other model keeps
+    *layers* as they are."""
+    from evalrx.core.capability import Capability
+
+    have = set(capabilities or ())
+    if Capability.LOOP_PASSES in have:
+        layers = with_loop_layers(layers)
+    if Capability.ROUTING in have:
+        layers = with_routing_layers(layers)
+    return layers
 
 
 def candidate_steps(layers: "tuple[Layer, ...]" = LAYERS) -> list[PlanStep]:

@@ -53,6 +53,7 @@ FAMILY_QUESTIONS: dict[str, str] = {
     "lens": "What do intermediate states predict, layer by layer?",
     "causal": "Which internal route carries the effect, measured by intervening on it?",
     "geometry": "How are cases arranged in representation space?",
+    "routing": "Which experts does a mixture-of-experts model send its tokens to?",
     "weight_edit": "What does a direct weight edit change, and is the change specific?",
     "agent": "Where does a multi-step agent run go wrong?",
 }
@@ -453,6 +454,13 @@ def availability(spec: ProbeToolSpec, model: "Model | None", data: Any = None, *
     if lacking:
         where = "a local white-box model" if spec.access == "white_box" else "the model"
         fail("capability", f"needs {where} that provides: {', '.join(lacking)}")
+    elif model is not None:
+        from evalrx.core.analyzer import looped_stack_gap
+
+        gap = (looped_stack_gap(registry.analyzers.get(spec.name), model)
+               if registry.analyzers.has(spec.name) else None)
+        if gap:
+            fail("capability", gap)
 
     if model is not None or spec.requires:
         model_modalities = set(getattr(model, "modalities", None) or {"text"})

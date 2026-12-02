@@ -42,6 +42,8 @@ class WeightEditStructure(Analyzer):
     # capability vocabulary has no entry for parameter access, and every
     # backend that provides full logits holds the module in process.
     requires = frozenset({Capability.LOGITS})
+    #: reads parameters only: no forward pass, so nothing here depends on how often a layer runs
+    execution_steps = True
     question = "What exactly did the edit change in the weights?"
     probe_cost = "light"
     probe_intervenes = False

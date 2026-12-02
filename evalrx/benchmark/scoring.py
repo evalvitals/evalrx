@@ -2,13 +2,17 @@
 
 ``exact_or_numeric`` is the ChartQA/Spatial457 rule from
 ``examples/m1_m5/vlm_benchmark_common.py`` (label-blind final-answer
-extraction, normalisation, relaxed numeric tolerance);
+extraction, normalisation, relaxed numeric tolerance). Against a numeric gold a
+number with its unit after it is read as the number (``5 pounds``, ``$2 per
+hour``, ``13 years.``): :func:`_quantity`;
 ``multiple_choice_letter`` and ``yes_no`` are the MMAU / AudioCaps parsers from
 the ``m1_m5`` audio examples. ``llm_graded`` delegates to the dataset's own
 grader (see ``tasks/llm/specs.py``);
 ``short_answer_em`` is SQuAD's normalisation (HotpotQA's official metric and
 dspy's ``answer_exact_match``) on the extracted answer — unlike
 ``normalize_answer`` it REMOVES punctuation, so ``"Paris."`` == ``"Paris"``.
+``item_sequence`` is for answers that are a short sequence of items (a grid position,
+a list, a set of pairings): :func:`sequence_key`.
 
 :func:`answer_key` reads the answer an output commits to without the gold, and
 :func:`same_answer` says when two such keys are one answer under the same
@@ -47,6 +51,35 @@ def _number(value: Any) -> float | None:
         return None
 
 
+#: A number with its unit after it, in :func:`normalize_answer`'s form (``1,200 dollars`` arrives
+#: as ``1 200 dollars``): one number, then words without a digit, then at most a closing period.
+_QUANTITY = re.compile(r"(?P<number>[-+]?(?:\d{1,3}(?: \d{3})+|\d+)(?:\.\d+)?)%?"
+                       r"(?P<unit>(?: [^\W\d_][^\s\d]*)*)\.?")
+#: Words that join two quantities (``2 and a half hours``, ``5 or more``): not a unit.
+_JOINS = frozenset({"and", "or", "plus", "minus", "point"})
+
+
+def _quantity(value: Any) -> float | None:
+    """The number of an answer that is one number followed by its unit: ``5 pounds`` -> 5,
+    ``2 per hour`` -> 2, ``13 years.`` -> 13, ``5.`` -> 5. ``None`` for anything else: a second
+    number (``57 and 58``, ``3 out of 4``), text before the number (``about 5``), or a word
+    that joins two quantities. The unit is not converted or checked, the gold names none.
+
+    Measured before this rule (2026-11-29, greedy): 12 of 23 FAIL labels of Dory 1.0 4B on 128
+    GSM8K questions were the gold number with a unit (``Answer: 5 pounds``), 9 of 36 of
+    TML-d24-varloop on 96 ChartQA questions (``13 years``)."""
+    match = _QUANTITY.fullmatch(normalize_answer(value))
+    if not match or _JOINS & set(match.group("unit").split()):
+        return None
+    return float(match.group("number").replace(" ", ""))
+
+
+def _answer_number(value: Any) -> float | None:
+    """The number an answer states: a bare number, else a number with its unit."""
+    number = _number(value)
+    return number if number is not None else _quantity(value)
+
+
 def extract_final_answer(raw: str) -> str:
     """Label-blind final-answer extraction: the last ``Answer:``-tagged span,
     else the last non-empty line. Candidates may reason before answering."""
@@ -78,7 +111,8 @@ def answer_matches(observed: str, expected: Any, *, numeric_tolerance: float) ->
         target = _ALIASES.get(target, target)
         if candidate == target:
             return True
-        candidate_number, target_number = _number(candidate), _number(target)
+        target_number = _number(target)           # a unit counts only against a gold that is a number
+        candidate_number = _answer_number(candidate) if target_number is not None else None
         if candidate_number is None or target_number is None:
             continue
         if _within(candidate_number, target_number, numeric_tolerance):
@@ -175,6 +209,59 @@ def squad_em(observed: str, golds: list) -> bool:
     return any(candidate == squad_normalize(g) for g in golds)
 
 
+_BOXED = re.compile(r"\\boxed\s*\{((?:[^{}]|\{[^{}]*\})*)\}")
+_ORDINALS = {word: str(n) for n, word in enumerate(
+    ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth",
+     "eleventh", "twelfth"), start=1)}
+#: Words of a position answer that name no item (``Row 4 Column 17``, ``the second one``).
+_SEQUENCE_FILLER = frozenset({"row", "column", "the", "and", "one"})
+_SEQUENCE_ITEM = re.compile(r"\d+(?:\.\d+)?|[^\W\d_]+|[<>=]")
+
+
+def _sequence_items(text: str) -> list[str]:
+    items = []
+    for raw in _SEQUENCE_ITEM.findall(text):
+        item = _ORDINALS.get(raw, raw)
+        if item in _SEQUENCE_FILLER:
+            continue
+        if item[0].isdigit():
+            item = f"{float(item):g}" if "." in item else str(int(item))
+        items.append(item)
+    return items
+
+
+def sequence_form(answer: Any) -> str:
+    """The canonical form of an answer that is a sequence of items: its numbers, words and
+    comparison signs in order, lower-cased, without brackets, separators or filler words, and
+    with ordinal words as numbers. ``(4,7)``, ``4, 7``, ``Row 4 Column 7`` and ``fourth row,
+    seventh column`` all give ``4 7``; ``(1,12)`` and ``(11,2)`` stay apart.
+
+    A list of two or more pairings (``1-C, 2-G, 3-D``) is sorted, so the pairings may come in
+    any order; inside a pairing the order is kept. Every other list keeps its order: a rule
+    without the gold cannot tell a list that is a set (``2,3,5``) from one that is not."""
+    text = re.sub(r"(\d)(?:st|nd|rd|th)\b", r"\1", str(answer).lower())      # 2nd -> 2
+    for dash in ("\u2212", "\u2013", "\u2014"):
+        text = text.replace(dash, "-")
+    parts = [part for part in re.split(r"[,;]", text) if part.strip()]
+    pairs = []
+    for part in parts:
+        sides = [" ".join(_sequence_items(side)) for side in part.split("-")]
+        if len(sides) != 2 or not all(sides):
+            break
+        pairs.append("-".join(sides))
+    if len(parts) >= 2 and len(pairs) == len(parts):
+        return ",".join(sorted(pairs))
+    return " ".join(_sequence_items(text))
+
+
+def sequence_key(output: str) -> str:
+    """:func:`sequence_form` of the answer *output* commits to: the content of its last
+    ``\\boxed{...}``, else the final answer :func:`extract_final_answer` reads."""
+    text = str(output or "")
+    boxed = _BOXED.findall(text)
+    return sequence_form(boxed[-1] if boxed else extract_final_answer(text))
+
+
 #: Task kinds whose answers are free text graded by a model or a caption metric:
 #: two outputs can agree without being equal strings, so no answer key is read.
 _UNKEYED = frozenset({"llm_graded", "chair_caption"})
@@ -186,7 +273,9 @@ def answer_key(kind: str, output: str, *, choices: list | None = None) -> "str |
     Two outputs with the same key give the same answer, so a triage check can tell
     whether an answer moved across samples or rewordings without grading either.
     ``""`` means the output commits to no readable answer; ``None`` means the
-    task kind has no categorical answer to compare.
+    task kind has no categorical answer to compare. An ``exact_or_numeric`` key drops a
+    unit as the grader does against a numeric gold, so on a task whose golds are text
+    two answers that differ only in the unit (``2 pm`` / ``2 am``) share a key.
     """
     text = str(output if output is not None else "")
     if kind in _UNKEYED:
@@ -197,12 +286,14 @@ def answer_key(kind: str, output: str, *, choices: list | None = None) -> "str |
         return parsed_yes_no(text).lower()
     if kind == "short_answer_em":
         return squad_normalize(extract_final_answer(text)) if text.strip() else ""
+    if kind == "item_sequence":
+        return sequence_key(text)
     if kind == "exact_or_numeric":
         if not text.strip():
             return ""
         candidate = normalize_answer(extract_final_answer(text))
         candidate = _ALIASES.get(candidate, candidate)
-        number = _number(candidate)
+        number = _answer_number(candidate)        # "5 pounds" and "5" are one answer, as for the grader
         return f"{number:g}" if number is not None else candidate
     raise ValueError(f"unknown task kind {kind!r}")
 
@@ -237,6 +328,9 @@ def score_output(kind: str, output: str, gold: Any, *, numeric_tolerance: float 
         return parsed_yes_no(output) == str(golds[0]).strip().capitalize()
     if kind == "short_answer_em":
         return squad_em(output, golds)
+    if kind == "item_sequence":
+        key = sequence_key(output)
+        return bool(key) and any(key == sequence_form(g) for g in golds)
     if kind == "llm_graded":
         from .tasks import llm as _llm
 

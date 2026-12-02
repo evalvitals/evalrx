@@ -69,6 +69,10 @@ class WeightEditAudit(Analyzer):
 
     name = "weight_edit_audit"
     requires = frozenset({Capability.LOGITS})
+    #: acts on parameters and reads the model's own logits, never a layer by its index. An
+    #: edited weight of a looped block is used once per pass; the steering control's shift is
+    #: the edit's mean effect per use
+    execution_steps = True
     question = "Does the edit change the answer, and more than a matched random change would?"
     signal_docs = {
         "we_delta_edit": (
@@ -148,12 +152,17 @@ class WeightEditAudit(Analyzer):
                   if isinstance(m, torch.nn.Linear)}
         steerable = bool(self.steering) and all(key in owners for key, _ in resolved)
         act_sum: dict[str, Any] = {}
+        # How often each edited layer runs in one forward: once, or once per pass when it
+        # sits in a looped block. The sums below then hold that many inputs per case.
+        uses: Counter = Counter()
+        uses_per_forward: dict[str, int] = {}
         handles = []
         if steerable:
             def make(key: str):
                 def hook(_m: Any, args: Any) -> None:
                     x = args[0].detach()[0, -1].double().cpu()
                     act_sum[key] = x if key not in act_sum else act_sum[key] + x
+                    uses[key] += 1
                 return hook
             handles = [owners[key].register_forward_pre_hook(make(key)) for key, _ in resolved]
 
@@ -162,11 +171,13 @@ class WeightEditAudit(Analyzer):
         skipped: Counter = Counter()
         try:
             for case in cases.stratified_head(self.max_cases):
+                before = dict(uses)
                 try:
                     clean = last_logits(case.inputs)
                 except Exception:  # noqa: BLE001 - an unreadable case is counted, not fatal
                     skipped["forward_failed"] += 1
                     continue
+                uses_per_forward = {key: count - before.get(key, 0) for key, count in uses.items()}
                 margin, why = build_margin(self.target, clean, model=model, case=case)
                 if margin is None:
                     skipped[why] += 1
@@ -212,7 +223,8 @@ class WeightEditAudit(Analyzer):
         if steerable:
             delta = self.edit.as_delta(module)
             shifts = {
-                t.name: torch.from_numpy(t.delta).double() @ (act_sum[t.name] / n)
+                t.name: torch.from_numpy(t.delta).double() @ (
+                    act_sum[t.name] / (n * max(1, uses_per_forward.get(t.name, 1))))
                 for t in delta.tensors if t.name in act_sum
             }
             with output_shift(module, shifts):

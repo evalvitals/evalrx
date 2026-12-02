@@ -33,7 +33,7 @@ REASON_FIRST_TOKENS = 4096
 class Task:
     name: str                                  # registry key; also data/<name>/
     modality: str                              # vlm | llm | alm
-    kind: str                                  # exact_or_numeric | multiple_choice_letter | yes_no | llm_graded | short_answer_em
+    kind: str                                  # exact_or_numeric | multiple_choice_letter | yes_no | llm_graded | short_answer_em | item_sequence
     title: str                                 # human label used in protocols/logs
     download: Callable[..., dict]              # download(out_dir: Path, limit: int, seed: int) -> summary
     protocol: Callable[[str], Any]             # protocol(model_label) -> ExperimentProtocol

@@ -8,8 +8,11 @@ patching estimates the effect of patching each SINGLE token ``t`` at each layer
     effect(l, t) ≈ (h_clean[l, t] − h_corrupt[l, t]) · ḡ[l, t]
 
 where ``h[l, t]`` is the residual stream ENTERING decoder layer ``l`` (the site
-``causal_trace`` patches, under the same corruptions and noise draws) and ``ḡ``
-is ``∂margin / ∂h[l, t]``:
+``causal_trace`` patches, under the same corruptions and noise draws; an
+execution step, so on a looped stack a layer of the block is one site per pass;
+on a stack whose layers read block states, the whole site state of
+:mod:`~evalrx.analyzers._internals.carried`, as ``causal_trace`` writes it)
+and ``ḡ`` is ``∂margin / ∂h[l, t]``:
 
 * ``ig_steps = 1`` — taken at one end: the CORRUPTED run for
   ``direction="denoise"`` (Nanda: the estimate of restoring the clean token
@@ -176,6 +179,10 @@ class AttributionPatchingAnalyzer(Analyzer):
     requires = frozenset({Capability.GRADIENTS, Capability.HIDDEN_STATES, Capability.LOGITS})
     applies_to_modalities = frozenset({"image", "video", "audio"})
     requires_modalities = frozenset({"image", "video", "audio"})
+    #: sites and depths are execution steps (a layer on a plain stack)
+    execution_steps = True
+    #: the corruption and the exact checks overwrite the residual stream
+    writes_residual = True
     signal_docs = {
         "ap_margin_clean": ("Clean answer margin", "Logit margin of the target answer token with the media intact."),
         "ap_media_effect": ("Margin lost to corrupt media", "How much the answer margin falls when the media tokens are corrupted; near zero = the answer did not depend on the media."),
@@ -244,7 +251,7 @@ class AttributionPatchingAnalyzer(Analyzer):
         module = torch_module(model, self.name)
         stack = decoder_stack(module)
         mergers = deepstack_mergers(module)
-        n_layers = stack.n_layers
+        n_layers = stack.n_steps                 # sites and depths count layer executions
         layers = list(range(n_layers))
         depth = [layer / max(1, n_layers - 1) for layer in layers]
         mid = [layer for layer in layers if n_layers / 3 <= layer < 2 * n_layers / 3] or layers
@@ -262,7 +269,7 @@ class AttributionPatchingAnalyzer(Analyzer):
             recording = _recorded(mergers, record) if record is not None else nullcontext()
             with recording, noised, residual_hooks(
                     model, capture=dict.fromkeys(layers) if capture else None, replace=replace,
-                    keep_grad=grad, analyzer=self.name) as hooks:
+                    keep_grad=grad, carried=True, analyzer=self.name) as hooks:
                 trace = model.forward(inputs, capture={Capability.LOGITS},
                                       spec=CaptureSpec(with_grad=grad, to_cpu=False))
             return trace, hooks.captured
@@ -272,7 +279,7 @@ class AttributionPatchingAnalyzer(Analyzer):
             return margin.value(trace.require(Capability.LOGITS)[-1:])
 
         def gradients(margin: Any, trace: Any, states: dict) -> "tuple[list, list]":
-            """``(∂margin/∂h[l], h[l])`` per layer, both ``(seq, dim)``."""
+            """``(∂margin/∂h[l], h[l])`` per layer, both ``(seq, width of the site state)``."""
             hidden = [states[layer] for layer in layers]
             if not all(h.requires_grad for h in hidden):
                 raise RuntimeError(
@@ -466,6 +473,7 @@ class AttributionPatchingAnalyzer(Analyzer):
             "ig_steps": self.ig_steps,
             "direction": self.direction,
             "deepstack_layers": len(mergers),
+            **({"execution": stack.plan.describe()} if stack.plan.looped else {}),
             "target": self.target,
             "mean_media_effect": round(sum(r["ap_media_effect"] for r in per_case) / n, 4),
             "frac_traceable": round(len(curves) / n, 4),

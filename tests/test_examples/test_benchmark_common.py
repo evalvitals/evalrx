@@ -166,6 +166,33 @@ def test_scorers_by_task_kind(common):
         score("bogus", "x", ["x"])
 
 
+def test_a_number_with_its_unit_is_the_number_against_a_numeric_gold(common):
+    """``Answer: 5 pounds`` against a gold of 5 was a FAIL label: 12 of 23 on one GSM8K run."""
+    _, _, scoring, _ = common
+
+    def score(output, gold, tolerance=0.0):
+        return scoring.score_output("exact_or_numeric", output, [gold], numeric_tolerance=tolerance)
+
+    for output, gold in [("Answer: 5 pounds", "5"), ("Answer: $2 per hour", "2"), ("13 years.", "13"),
+                         ("Answer: 1,200 dollars", "1200"), ("4.3 billion British pounds", "4.3"),
+                         ("Answer: 5.", "5"), ("4 percent", "4"), ("-3 degrees", "-3"), ("Answer: 0 bees", "0"),
+                         ("100 barrels of wine per year", "100")]:
+        assert score(output, gold), (output, gold)
+    assert score("1103.17 million metric tons", "1104.17", 0.05)          # the task's tolerance still applies
+    assert not score("5 pounds", "6") and not score("48 billion U.S. dollars", "93", 0.05)
+    # not one number and its unit: a second number, text before it, two quantities joined
+    for output, gold in [("57 and 58", "57"), ("3 out of 4", "3"), ("1968 and 1969", "1968"), ("about 5 pounds", "5"),
+                         ("2 and a half hours", "2"), ("5 or more", "5"), ("3 point 5", "3"), ("5 m2", "5"),
+                         ("Answer: Rayna would have $120, Kassidy would have $30", "120")]:
+        assert not score(output, gold), (output, gold)
+    # only a gold that is a number has a unit to drop: a text gold is matched as text
+    assert score("2 pm", "2 pm") and not score("2 pm", "2 am") and not score("2", "2 pm")
+    # the key reads the same number, so "5 pounds" and "5" are one answer for the triage checks
+    key = scoring.answer_key
+    assert key("exact_or_numeric", "Answer: 5 pounds") == key("exact_or_numeric", "5.") == "5"
+    assert key("exact_or_numeric", "57 and 58") == "57 and 58"
+
+
 def test_answer_keys_read_answers_without_the_gold(common):
     # the triage U checks compare these keys across samples and rewordings
     _, tasks, scoring, _ = common
@@ -310,7 +337,7 @@ def test_default_tasks_and_pinned_sets(common):
     for task in tasks.TASKS.values():
         assert task.pinned_m1 and task.kind in {
             "exact_or_numeric", "multiple_choice_letter", "yes_no", "llm_graded",
-            "short_answer_em", "chair_caption"}
+            "short_answer_em", "chair_caption", "item_sequence"}
         assert task.download is not None and callable(task.protocol)
 
 
@@ -892,6 +919,8 @@ def test_gsm8k_cases_score_through_the_numeric_grader(common, tmp_path, monkeypa
     assert four.metadata["gold"] == "12"
     assert tasks.score_case(four, "Reasoning...\nAnswer: 12")
     assert tasks.score_case(four, "Answer: $12.00")               # currency + decimals
+    assert tasks.score_case(four, "Answer: 12 apples")            # the unit after the number
+    assert not tasks.score_case(four, "Answer: 12 or 13")
     assert not tasks.score_case(four, "Answer: 13")
     comma = cases[3]                                              # gold "1234"
     assert tasks.score_case(comma, "Answer: 1,234")

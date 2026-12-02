@@ -45,6 +45,9 @@ class AttentionRolloutAnalyzer(Analyzer):
     requires = frozenset({Capability.ATTENTION})
     single_case = True
     applies_to_modalities = frozenset({"text", "image"})
+    #: composes the trace's attention maps in the order the model produced them: one per
+    #: layer execution on a looped stack
+    execution_steps = True
 
     top_k: int
 
@@ -73,4 +76,11 @@ class AttentionRolloutAnalyzer(Analyzer):
             tokens=trace.tokens, artifacts={"rollout": rollout},
         )
         result.findings = {"seq_len": seq, "n_layers": len(attns), "top_rollout_tokens": top}
+        execution = (trace.extras or {}).get("execution")
+        if execution:
+            result.findings["execution"] = execution
+            result.findings["_loop_note"] = (
+                "The rollout multiplies the attention of the layer executions in order. State the "
+                "model carries around the looped block (each pass starts again from the state before "
+                "the loop) is a path the product does not follow.")
         return result

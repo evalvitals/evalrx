@@ -358,6 +358,9 @@ class RelativeAttentionAnalyzer(Analyzer):
     # Needs pixels present, not merely declared: an omni model on an audio
     # batch matches on "image" and would map attention over nothing.
     requires_modalities = frozenset({"image", "video"})
+    #: reads the trace's attention maps as the model produced them: ``layer`` is a share of
+    #: the layer executions on a looped stack
+    execution_steps = True
 
     general_prompt: str
     layer: 'int | float'
@@ -380,6 +383,7 @@ class RelativeAttentionAnalyzer(Analyzer):
         errors: list[str] = []
         first_exc: Exception | None = None
         first: tuple | None = None  # (rel_np, spatial_map, n_img, n_layers)
+        execution: "dict | None" = None
         first_case_id: str | None = None
         maps_fail: list[np.ndarray] = []
         maps_pass: list[np.ndarray] = []
@@ -392,7 +396,7 @@ class RelativeAttentionAnalyzer(Analyzer):
 
         for case in cases.stratified_head(self.max_cases):
             try:
-                rel_np, spatial_map, n_img, n_layers = self._relative_map(model, case)
+                rel_np, spatial_map, n_img, n_layers, execution = self._relative_map(model, case)
             except Exception as exc:  # noqa: BLE001 - record and continue the batch
                 errors.append(f"{case.id}: {exc}")
                 if first_exc is None:
@@ -466,6 +470,8 @@ class RelativeAttentionAnalyzer(Analyzer):
             # spatial-map-shaped artifact should be alpha-blended onto.
             "spatial_map_case_id": first_case_id,
         }
+        if execution:
+            findings["execution"] = execution
         if "fail_mean_map" in artifacts:
             findings["fail_mean_map_case_id"] = fail_rep_id
         if "pass_mean_map" in artifacts:
@@ -493,8 +499,11 @@ class RelativeAttentionAnalyzer(Analyzer):
         result.findings = findings
         return result
 
-    def _relative_map(self, model: "Model", case) -> "tuple[np.ndarray, np.ndarray, int, int]":
-        """One specific/general forward pair → (rel_map, spatial_map, n_img, n_layers)."""
+    def _relative_map(self, model: "Model", case) -> "tuple[np.ndarray, np.ndarray, int, int, dict | None]":
+        """One specific/general forward pair → (rel_map, spatial_map, n_img, n_layers, execution).
+
+        ``n_layers`` counts the attention maps the forward returned: one per layer
+        execution on a looped stack, whose plan is then ``execution``."""
         import torch  # noqa: F401 - tensor ops below
 
         # Forward pass 1: task-specific prompt
@@ -554,7 +563,7 @@ class RelativeAttentionAnalyzer(Analyzer):
             side = int(n_img ** 0.5)
             spatial_map = rel_np.reshape(side, side) if side * side == n_img else rel_np
 
-        return rel_np, spatial_map, n_img, n_layers
+        return rel_np, spatial_map, n_img, n_layers, (specific_trace.extras or {}).get("execution")
 
 
 def _attention_features(rel_np: np.ndarray, spatial_map: np.ndarray) -> dict:

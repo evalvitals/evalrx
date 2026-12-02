@@ -15,7 +15,16 @@ This module is torch-free.
 
 from __future__ import annotations
 
-from evalrx.core.spec import AttnSemantics, AudioSpec, JaxSpec, ModelSpec, ModulePaths, VisionSpec
+from evalrx.core.spec import (
+    AttnSemantics,
+    AudioSpec,
+    JaxSpec,
+    LoopSpec,
+    ModelSpec,
+    ModulePaths,
+    TurnSpec,
+    VisionSpec,
+)
 
 REGISTRY: dict[str, ModelSpec] = {}
 
@@ -180,6 +189,63 @@ for _key, _repo, _n_layers in (
             "template render; the 2B template defaults off and the 9B template "
             "defaults on when the kwarg is absent",
         ),
+    ))
+
+# Qwen3.6-35B-A3B -- the Qwen3.5 hybrid stack with a mixture of experts in every layer
+# (``model_type`` qwen3_5_moe, native in transformers; loaded here with 5.24.1). One
+# checkpoint, two specs, as for Qwen3.5: the text spec loads the language tower alone
+# (``AutoModelForCausalLM`` -> ``Qwen3_5MoeForCausalLM``), ``-vl`` adds the vision tower.
+# Both were loaded on one A100 (2026-11-29, bf16, eager) and give the same next-token
+# distribution on a text prompt.
+_QWEN36_MOE_CAVEATS = (
+    "HYBRID stack: 40 layers, layer_types is [linear, linear, linear, full] x 10 "
+    "(full_attention_interval=4), so a forward returns 10 attention tensors and position "
+    "i is model layer 4i+3 -- attention_rollout composes a partial path here and must not "
+    "be read as a full-depth rollout",
+    "mixture of experts in every layer: 256 experts, 8 per token, chosen by mlp.gate "
+    "(softmax over the scores, the 8 largest, renormalised to sum to 1). Every token also "
+    "passes a shared expert (mlp.shared_expert, scaled by a sigmoid gate) that the router "
+    "does not choose, so the routing an analyzer reads (ROUTING) describes the routed part "
+    "of a layer's MLP output, not all of it. The experts are stacked Parameters "
+    "(mlp.experts.gate_up_proj / down_proj), not one module per expert",
+    "the router's scores are bf16 and tie often. On the checkpoint (4 ChartQA prompts, "
+    "47,160 token-by-layer rows) the 8th and 9th largest scores were equal on 29% of the "
+    "rows, and the 8 largest recomputed from the scores were another set than the model "
+    "chose on 17% (19% and 11% on 2 text prompts); the model's own choice was a valid top "
+    "8 on every row. Read the experts the router returns (analyzers/_internals/routing.py "
+    "does), do not recompute them from its scores",
+    "one 80 GB card holds it in bf16: 65.4 GB after the load with the vision tower, 64.6 GB "
+    "without, 66.1 GB at the peak of a forward that returns attention and hidden states for "
+    "459 tokens. A forward returns 10 attention maps (16 heads), 41 hidden states and 40 "
+    "routed steps. A full triage of the -vl spec ran on that card (ChartQA, 96 cases): the "
+    "attention tap and the patchscope passed their own checks",
+    "thinking is OFF here: the spec sends enable_thinking=False on every template render "
+    "(the template thinks unless the kwarg is false)",
+)
+for _key, _auto, _processor, _paths, _vision, _note in (
+    ("qwen3.6-35b-a3b", "AutoModelForCausalLM", "AutoTokenizer",
+     ModulePaths(decoder_layers="model.layers", router="mlp.gate", experts="mlp.experts"), None,
+     "checkpoint is Qwen3_5MoeForConditionalGeneration (vision tower + image_token_id); this "
+     "spec loads the text tower only, so no image analyzer is offered and no TokenTypeMap is "
+     "built"),
+    ("qwen3.6-35b-a3b-vl", "AutoModelForImageTextToText", "AutoProcessor",
+     ModulePaths(decoder_layers="model.language_model.layers", vision_tower="model.visual",
+                 vision_blocks="model.visual.blocks", router="mlp.gate", experts="mlp.experts"),
+     VisionSpec(image_token_id_attr="image_token_id",
+                merge_size_attr="vision_config.spatial_merge_size", grid_source="grid_thw"),
+     "same checkpoint as the text spec without the -vl suffix; this one loads the vision "
+     "tower and builds the TokenTypeMap. Its family is not in BATCHED_MULTIMODAL_FAMILIES "
+     "(batched answers were not checked against single ones), so hf_local runs one "
+     "multimodal input at a time"),
+):
+    _add(ModelSpec(
+        key=_key, family="qwen3_5_moe", model_type="qwen3_5_moe", hf_repo="Qwen/Qwen3.6-35B-A3B",
+        auto_class=_auto, processor_class=_processor,
+        min_transformers="5.24.0", is_moe=True, is_reasoning=True, tool_calling=True,
+        chat_template_kwargs={"enable_thinking": False},
+        attn_semantics=AttnSemantics.HYBRID_SPARSE,
+        module_paths=_paths, vision=_vision,
+        caveats=_QWEN36_MOE_CAVEATS + (_note,),
     ))
 
 # ----------------------------------------------------------------------
@@ -701,6 +767,140 @@ _add(ModelSpec(
         "hf_local loads 'nemotron-3-nano-omni-30b-a3b-reasoning' (BF16)",
     ) + _NEMOTRON_OMNI_CAVEATS[1:3],
 ))
+
+# ----------------------------------------------------------------------
+# Looped transformers: one block of layers runs several times per token (2026-11-29)
+# ----------------------------------------------------------------------
+# Both families are native in transformers >= 5.24.0 and were loaded on one A100 with
+# 5.24.1. The pass count is a config value the model code reads at every forward
+# (``LoopSpec.passes_attr``), so one loaded checkpoint answers at any of its counts.
+_LOOPED_CAVEATS = (
+    "looped: a forward returns one hidden state and one attention map per layer "
+    "EXECUTION, not per layer module, and a hook on a looped layer fires once per pass. "
+    "The white-box access addresses execution steps (analyzers/_internals/sites.py; a "
+    "trace's extras['execution'] lists them). A white-box analyzer runs on a looped spec "
+    "only when it declares execution_steps; head_attribution does not (a head's write of "
+    "an earlier pass does not reach the final residual unchanged) and is refused there",
+    "the pass count: --loop-passes / RuntimeConfig.arch['loop_passes'] sets it for a run, "
+    "Model.at_loop_passes(n) for a block of calls; the benchmark records it in the run's "
+    "model identity. Unset = the checkpoint's own",
+)
+_add(ModelSpec(
+    key="dory1.0-4b", family="dory", model_type="dory",
+    hf_repo="nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16",
+    auto_class="AutoModelForCausalLM", processor_class="AutoTokenizer",
+    min_transformers="5.24.0", is_reasoning=True,
+    # the template defaults to thinking ON; False pre-fills an empty <think></think>
+    chat_template_kwargs={"enable_thinking": False},
+    # softmax attention under a causal (full or sliding-window) mask; see the caveat
+    attn_semantics=AttnSemantics.STANDARD,
+    module_paths=ModulePaths(decoder_layers="model.layers"),
+    loop=LoopSpec(
+        passes_attr="n_recurrent_loops", choices=(1, 2, 3, 4),
+        start_attr="n_input_layers", length_attr="n_recurrent_layers",
+        carry="every loop re-enters the block with norm(its state) + the input block's output",
+    ),
+    caveats=_LOOPED_CAVEATS + (
+        "36 layer modules = 8 input + 20 recurrent + 8 output; the checkpoint's own count is "
+        "2 loops (56 layer executions), its card offers 1 to 4 and does not say which counts "
+        "it was trained at. Read the block sizes off the LIVE config: config.json lists "
+        "attention and MLP sub-blocks separately (72, 40 recurrent) and DoryConfig halves them",
+        "normalized GPT: hidden states stay on the unit sphere and a layer's residual update "
+        "is an interpolation. The output head (DoryLMHead) multiplies each token's logit by a "
+        "learned factor; hf_local's unembed_weight() returns the weight with that factor "
+        "folded in, so a lens readout W @ norm(h) is the head's own output",
+        "sliding-window attention (1024) with full attention every fourth layer, softmax "
+        "in both. Checked on the checkpoint (eager, bf16, 1 to 4 loops): the attention tap "
+        "engages every layer execution (36 / 56 / 76 / 96) and reproduces the logits exactly, "
+        "so attention edits act on a token matrix. What the attention writes is then gated "
+        "per channel (s_gate) before o_proj, outside the attention function",
+        "thinking is OFF here (enable_thinking=False on every render); text only; ~8 GB "
+        "BF16. The GGUF sibling runs only on NVIDIA's llama.cpp fork and has no spec",
+    ),
+))
+for _key, _repo, _choices, _note in (
+    ("tml-d24-varloop", "thinkingmachines/TML-d24-varloop-research", (1, 2, 3, 4, 5),
+     "trained with 1 to 5 passes (1:2:6:2:1), then post-trained at 3; its card says not to "
+     "compare its scores with Inkling 2 Mini's"),
+    ("inkling-2-mini", "thinkingmachines/Inkling-2-Mini", (3,),
+     "fixed at 3 passes: no pass count to set, so no LOOP_PASSES capability"),
+):
+    _add(ModelSpec(
+        key=_key, family="inkling2_loop", model_type="inkling2_loop", hf_repo=_repo,
+        auto_class="AutoModelForMultimodalLM", processor_class="AutoProcessor",
+        min_transformers="5.24.0", is_moe=True, is_reasoning=True,
+        # "none" is the template's lowest effort and the model still writes a thinking
+        # message under it (40 to 70 tokens on one-line questions), so the prompt opens
+        # the answer message itself. The turn runs to its end and the answer is its last
+        # text message; see the caveats
+        chat_template_kwargs={"reasoning_effort": "none"},
+        answer_prefix="<|message_model|><|content_text|>",
+        turn=TurnSpec(message_open="<|message_model|>", answer_open="<|content_text|>",
+                      message_end="<|end_message|>"),
+        attn_semantics=AttnSemantics.UNVERIFIED,
+        module_paths=ModulePaths(decoder_layers="model.language_model.layers",
+                                 vision_tower="model.vision_tower",
+                                 router="mlp.gate", experts="mlp.experts"),
+        # The processor's image_grid_thw is already the grid of image TOKENS (448 x 448 ->
+        # [1, 12, 12], 144 placeholders), so there is no merge size to divide it by: with
+        # vision_config.spatial_merge_size (2) the maps came out 6 x 6 over 144 tokens
+        vision=VisionSpec(image_token_id_attr="image_token_id", merge_size_attr=None,
+                          grid_source="grid_thw"),
+        loop=LoopSpec(
+            passes_attr="text_config.loop_num_passes", choices=_choices, trained=_choices,
+            start_attr="text_config.loop_layer_index_start",
+            end_attr="text_config.loop_layer_index_end",
+            carry="every pass restarts from the state before the block and reads gated "
+                  "messages from the pass before it (into each layer's q, k, v and MLP inputs)",
+        ),
+        caveats=_LOOPED_CAVEATS + (
+            f"24 layer modules, layers 6 to 17 looped (48 layer executions at 3 passes); {_note}",
+            "direct answers by prefill: the generation prompt ends at the user's "
+            "<|end_message|> and the model itself opens its message and picks thinking or "
+            "text. This spec appends <|message_model|><|content_text|> (answer_prefix), so the "
+            "first generated token is the first token of a text message",
+            "the answer is the turn's last text message (turn): a turn is one or more "
+            "messages, each closed by <|end_message|>, and hf_local generates to the turn's "
+            "end and returns the content of the last <|content_text|> message. On one-step "
+            "questions (yes/no, a letter, one number) the opened message is the answer, 1 or "
+            "2 tokens, and the turn usually ends there. On multi-step questions the model "
+            "reasons inside the opened message (17 to 190 tokens on nine word problems at 3 "
+            "passes) and then writes a further text message with the answer alone, sometimes "
+            "after a thinking message; that answer can differ from the first message's (one "
+            "of twelve prompts: '3', then '30'). A turn cut by the output cap gives the last "
+            "text message written so far, and '' when it holds none. logprobs reads the "
+            "opened message only. chat() does not take the turn apart",
+            "--enable-thinking drops the prefix: the model opens with a thinking message "
+            "and the answer is still the last text message",
+            "MoE in every layer (128 experts, top 8; router mlp.gate, experts one fused "
+            "parameter); the forward can return router_logits, one per layer execution",
+            "NVFP4 + MXFP8 checkpoint (~20 GB, quant_method modelopt): transformers "
+            "dequantizes the experts to BF16 at load, ~51 GB on the card, any CUDA GPU",
+            "attention adds a relative position bias and per-token sinks and has no SDPA "
+            "dispatch (eager only: use --attn-impl auto or eager). The attention tap does not "
+            "reproduce sinks and refuses, so attn_semantics stays UNVERIFIED and attention "
+            "edits are refused. A captured map is token x token and its rows sum to less than "
+            "one, because the sink takes the rest: on one image prompt of TML-d24-varloop-research "
+            "(177 tokens, 3 passes, float32) the mean row sum of the 48 executions ran from 0.33 "
+            "to 0.92. The attention readers therefore report shares of a row that include the "
+            "sink's part, and attention_rollout renormalises each row over the tokens",
+            "a layer reads more than the hidden state it is called with: every layer attends "
+            "over the block states (earlier block-boundary states), and from the second pass "
+            "on a looped layer also gets messages from the previous pass. Residual captures "
+            "read the hidden-state argument at each of the 24 / 36 / 48 / 60 / 72 execution "
+            "steps (1 to 5 passes). A residual patch writes the position's whole site state "
+            "(hidden state, block states, and from the second pass on what the previous pass "
+            "left for the messages) and the written block states are carried to the layers "
+            "that read them later. Each later pass restarts from the state before the looped "
+            "block, so the state entering layer 6 in pass 2 is not layer 17's output, and a "
+            "patch inside a pass before the last reaches the output through the messages only",
+            "padded batches on hf_local are checked against single inputs on "
+            "TML-d24-varloop-research (float32, greedy, at 1, 3 and 5 passes; 12 text prompts, "
+            "4 images of one size, 4 of different sizes): the same text on every input, "
+            "logprobs within 1e-5. In bfloat16 the texts were also the same and the logprobs "
+            "differed by up to 0.12, the dtype's own noise",
+        ),
+    ))
 
 __all__ = ["REGISTRY", "get_spec", "list_specs"]
 

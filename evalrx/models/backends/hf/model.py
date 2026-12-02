@@ -19,8 +19,8 @@ lazily so this module imports on a torch-free install.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
-from contextlib import nullcontext
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, TypeVar
 
 from evalrx.core.capability import Capability, CapabilityError
@@ -38,6 +38,7 @@ from evalrx.models.backends.hf._util import (  # noqa: F401
     _populate_vision_extras,
     _read_nested_attr,
     collate_encodings,
+    last_answer_message,
     media_encoders_without_grad,
 )
 from evalrx.models.backends.hf.decoding import ContrastiveDecodingMixin
@@ -54,7 +55,7 @@ _R = TypeVar("_R")
 #: answers rather than an error, so any other multimodal family runs one input
 #: at a time until it is checked and added here.
 BATCHED_MULTIMODAL_FAMILIES = frozenset(
-    {"qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_5", "qwen2_audio"})
+    {"qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_5", "qwen2_audio", "inkling2_loop"})
 
 # capability -> HF forward flag
 _CAPTURE_FLAGS = {
@@ -93,7 +94,24 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
         # template renders tools (declared per-model via spec.tool_calling).
         if spec.tool_calling:
             caps.add(Capability.TOOL_CALLS)
+        # A looped stack returns one hidden state and one attention map per layer
+        # EXECUTION, and a hook on a looped layer fires once per pass. The capture
+        # capabilities are granted all the same: analyzers/_internals addresses execution
+        # steps, and a white-box analyzer that still indexes the decoder by layer module
+        # is refused on a looped model by Analyzer.execution_steps, not by a capability.
+        # LOOP_PASSES: more than one pass count to choose from.
+        if spec.loop is not None and spec.loop.variable:
+            caps.add(Capability.LOOP_PASSES)
+        # ROUTING: a mixture of experts whose router the spec locates (a hook on it reads
+        # the routing of every layer execution).
+        if spec.is_moe and spec.module_paths.router:
+            caps.add(Capability.ROUTING)
         self.capabilities = frozenset(caps)
+        unknown = sorted(set(runtime.arch) - set(self._ARCH_KEYS))
+        if unknown:
+            raise ValueError(f"{spec.key}: unknown runtime.arch keys {unknown}; known: {list(self._ARCH_KEYS)}")
+        if "loop_passes" in runtime.arch:
+            self._check_passes(runtime.arch["loop_passes"])  # before any weight is read
         self.modalities = frozenset(spec.modalities)  # text / image / audio / video, from the spec
 
     @classmethod
@@ -114,6 +132,7 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
         self = cls(spec, runtime or RuntimeConfig())
         self._apply_family_shims(model, tokenizer)
         self._hf = (model, tokenizer)  # bypass lazy load(); a bare tokenizer acts as processor
+        self._apply_arch()
         if Capability.ATTENTION in self.capabilities:
             self._ensure_eager_attention(model)
         return self
@@ -140,6 +159,9 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
 
         Applied to the top-level model AND an embedded ``language_model`` (the
         Omni wrapper generates through it). No-op for every other family.
+
+        A spec with an ``answer_prefix`` also stops on its ``answer_stop`` tokens,
+        and the two tokens of a spec's ``turn`` are looked up here.
         """
         if self.spec.family in self._GENERATE_SHIM_FAMILIES:
             import types
@@ -151,16 +173,58 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
                     continue
                 if hasattr(target, "_supports_default_dynamic_cache"):
                     target._supports_default_dynamic_cache = types.MethodType(lambda _self: False, target)
-                gen_cfg = getattr(target, "generation_config", None)
-                if gen_cfg is None or tok_eos is None:
-                    continue
-                current = gen_cfg.eos_token_id
-                ids = list(current) if isinstance(current, (list, tuple)) else ([current] if current is not None else [])
-                if tok_eos not in ids:
-                    gen_cfg.eos_token_id = ids + [int(tok_eos)]
-                    logger.info("%s: generation stops on tokenizer eos %s as well (was %s)",
-                                self.spec.key, tok_eos, current)
+                if tok_eos is not None:
+                    self._also_stop_on(target, [int(tok_eos)], "tokenizer eos")
+        if self.spec.answer_prefix and self.spec.answer_stop:
+            # The prefix opened the answer and these tokens close it. A model that writes
+            # several messages per turn would otherwise go on to the next one.
+            tok = getattr(processor, "tokenizer", processor)
+            ids = [tok.convert_tokens_to_ids(t) for t in self.spec.answer_stop]
+            unknown = [t for t, i in zip(self.spec.answer_stop, ids)
+                       if i is None or i == getattr(tok, "unk_token_id", None)]
+            if unknown:
+                raise ValueError(f"{self.spec.key}: spec.answer_stop tokens {unknown} are not in the vocabulary")
+            self._also_stop_on(model, [int(i) for i in ids], "the answer's closing token")
+        # the white-box access reads the looped block's layout through this mark
+        from evalrx.core.execution import mark_looped
+
+        mark_looped(model, self.spec.loop)
+        self._turn_ids = None
+        if self.spec.turn is not None:
+            tok = getattr(processor, "tokenizer", processor)
+            names = (self.spec.turn.message_open, self.spec.turn.answer_open, self.spec.turn.message_end)
+            ids = [tok.convert_tokens_to_ids(t) for t in names]
+            unknown = [t for t, i in zip(names, ids) if i is None or i == getattr(tok, "unk_token_id", None)]
+            if unknown:
+                raise ValueError(f"{self.spec.key}: spec.turn tokens {unknown} are not in the vocabulary")
+            self._turn_ids = (int(ids[0]), int(ids[1]), int(ids[2]))
         self._suppress_talker_audio(model)
+
+    #: ``(message_open, answer_open, message_end)`` token ids of ``spec.turn``, set at load.
+    _turn_ids: "tuple[int, int, int] | None" = None
+
+    def _answer_text(self, tok: Any, new_ids: Any, prompt_ids: Any) -> str:
+        """The text of one generated row. For a spec with a ``turn`` that is the content of
+        the turn's last answer message (:func:`last_answer_message`), not the thinking
+        messages and earlier answer messages before it; the prompt opened the first
+        message itself when it ends on the answer-open token (``spec.answer_prefix``)."""
+        if self._turn_ids is None:
+            return tok.decode(new_ids, skip_special_tokens=True)
+        opened = len(prompt_ids) > 0 and int(prompt_ids[-1]) == self._turn_ids[1]
+        content = last_answer_message([int(t) for t in new_ids], *self._turn_ids, opened=opened)
+        return tok.decode(content, skip_special_tokens=True)
+
+    def _also_stop_on(self, target, token_ids: "list[int]", what: str) -> None:
+        """Add *token_ids* to ``target.generation_config.eos_token_id``."""
+        gen_cfg = getattr(target, "generation_config", None)
+        if gen_cfg is None:
+            return
+        current = gen_cfg.eos_token_id
+        ids = list(current) if isinstance(current, (list, tuple)) else ([current] if current is not None else [])
+        new = [i for i in token_ids if i not in ids]
+        if new:
+            gen_cfg.eos_token_id = ids + new
+            logger.info("%s: generation stops on %s %s as well (was %s)", self.spec.key, what, new, current)
 
     def _suppress_talker_audio(self, model) -> None:
         """Never synthesize speech through an omni model's talker for a text benchmark.
@@ -229,12 +293,24 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
             warnings.warn(msg, stacklevel=2)
 
     def unembed_weight(self):
-        """The lm_head / unembedding weight ``(vocab, dim)`` for logit-lens."""
+        """The lm_head / unembedding weight ``(vocab, dim)`` for logit-lens.
+
+        A head that scales each token's logit by a learned factor (Dory's ``DoryLMHead``:
+        ``logits = (W h) * logit_scale * logit_scale_factor``) is returned with that
+        factor folded into its rows, in float32, so ``W @ h`` is the head's own output.
+        With the bare weight the readout of the final state named another token than the
+        model on over half the positions of a random-init Dory.
+        """
         from evalrx.models.backends.hf.discover import get_unembed
 
         model, _ = self._loaded
         head = get_unembed(model)
-        return getattr(head, "weight", None)
+        weight = getattr(head, "weight", None)
+        scale = getattr(head, "logit_scale", None)
+        if weight is None or scale is None:
+            return weight
+        factor = scale.float() * float(getattr(head, "logit_scale_factor", 1.0))
+        return weight.float() * factor[:, None].to(weight.device)
 
     def final_norm(self):
         """The final normalization module before the unembed (``None`` if not found).
@@ -246,6 +322,65 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
 
         model, _ = self._loaded
         return get_final_norm(model)
+
+    # -- looped models ---------------------------------------------------
+    #: ``RuntimeConfig.arch`` keys this backend applies.
+    _ARCH_KEYS = ("loop_passes",)
+
+    def _check_passes(self, passes: Any) -> int:
+        loop = self.spec.loop
+        if loop is None:
+            raise ValueError(f"{self.spec.key} is not a looped model: it has no pass count to set")
+        if isinstance(passes, bool) or not isinstance(passes, int) or passes not in loop.choices:
+            raise ValueError(f"{self.spec.key}: loop passes must be one of {list(loop.choices)}; got {passes!r}")
+        return passes
+
+    def _loop_holder(self) -> tuple[Any, str]:
+        """``(config object, attribute)`` of the live pass count.
+
+        The model code reads it at every forward, so a new value takes effect on the
+        next call (checked on Dory and Inkling 2 loop, transformers 5.24.1).
+        """
+        loop = self.spec.loop
+        if loop is None:
+            raise ValueError(f"{self.spec.key} is not a looped model: it has no pass count")
+        model, _ = self._loaded
+        head, _, name = loop.passes_attr.rpartition(".")
+        holder = _read_nested_attr(model.config, head, default=None) if head else model.config
+        if holder is None or not hasattr(holder, name):
+            raise AttributeError(f"{self.spec.key}: the loaded config has no {loop.passes_attr!r} "
+                                 "(spec.loop.passes_attr)")
+        return holder, name
+
+    def _apply_arch(self) -> None:
+        """Write ``runtime.arch`` into the loaded model's config."""
+        if "loop_passes" in self.runtime.arch:
+            holder, name = self._loop_holder()
+            before = getattr(holder, name)
+            setattr(holder, name, self._check_passes(self.runtime.arch["loop_passes"]))
+            logger.info("%s: loop passes (%s) = %s (the checkpoint's: %s)", self.spec.key, name,
+                        getattr(holder, name), before)
+
+    def loop_passes(self) -> "int | None":
+        if self.spec.loop is None:
+            return None
+        holder, name = self._loop_holder()
+        return int(getattr(holder, name))
+
+    def loop_choices(self) -> tuple[int, ...]:
+        return tuple(self.spec.loop.choices) if self.spec.loop is not None else ()
+
+    @contextmanager
+    def at_loop_passes(self, passes: int) -> Iterator[None]:
+        if Capability.LOOP_PASSES not in self.capabilities:
+            raise CapabilityError(analyzer="at_loop_passes", model=repr(self), missing={Capability.LOOP_PASSES})
+        holder, name = self._loop_holder()
+        before = getattr(holder, name)
+        setattr(holder, name, self._check_passes(passes))
+        try:
+            yield
+        finally:
+            setattr(holder, name, before)
 
     # -- lazy load -----------------------------------------------------
     def load(self) -> None:
@@ -307,6 +442,7 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
                 warnings.warn(msg)
         self._apply_family_shims(model, processor)
         self._hf = (model, processor)
+        self._apply_arch()
         logger.info(
             "loaded %s in %.1fs (capabilities=%s)",
             self.spec.key, time.monotonic() - start, sorted(c.value for c in self.capabilities),
@@ -327,7 +463,9 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
 
         With ``runtime.apply_chat_template`` the prompt becomes one user turn
         rendered through the chat template, carrying ``spec.chat_template_kwargs``
-        (``enable_thinking=False`` for the reasoning checkpoints). Without it —
+        (``enable_thinking=False`` for the reasoning checkpoints) and followed by
+        ``spec.answer_prefix`` (the opening of the answer, where the template has
+        no switch that turns thinking off). Without it —
         the default — the prompt is tokenised verbatim: completion mode, where
         an instruct/thinking model writes its own ``<think>`` block and never
         sees the thinking switch (Qwen3.5-2B ran 8192 tokens that way on a
@@ -344,7 +482,7 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
             add_generation_prompt=True,
             tokenize=False,
             **self.spec.chat_template_kwargs,
-        )
+        ) + self.spec.answer_prefix
 
     def _encode(self, prompt: str):
         import torch  # noqa: F401
@@ -376,7 +514,7 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
         def run(enc: Any) -> list[str]:
             with torch.no_grad():
                 out = model.generate(**enc, **decoding)
-            return [tok.decode(_new_tokens(row, prompt), skip_special_tokens=True)
+            return [self._answer_text(tok, _new_tokens(row, prompt), prompt)
                     for row, prompt in zip(out, enc["input_ids"])]
 
         return self._in_batches(list(inputs), run)
@@ -504,6 +642,13 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
         tok = getattr(processor, "tokenizer", processor)
         stop = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
         stop_ids = set(stop) if isinstance(stop, (list, tuple)) else {stop}
+        ends: dict[str, Any] = {}
+        if self._turn_ids is not None:
+            # A model that writes several messages per turn: the tokens read are those of
+            # its first message. What follows is another message (thinking, a restated
+            # answer), which is not this one's continuation.
+            stop_ids = {*stop_ids, self._turn_ids[2]} - {None}
+            ends = {"eos_token_id": sorted(stop_ids)}
 
         def run(enc: Any) -> list[list[TokenLogprob]]:
             with torch.no_grad():
@@ -513,6 +658,7 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
                     do_sample=False,
                     output_scores=True,
                     return_dict_in_generate=True,
+                    **ends,
                 )
             rows: list[list[TokenLogprob]] = []
             for row, prompt in enumerate(enc["input_ids"]):
@@ -669,7 +815,7 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
                 add_generation_prompt=True,
                 tokenize=False,
                 **self.spec.chat_template_kwargs,
-            )
+            ) + self.spec.answer_prefix
             proc_kwargs = {"text": [text], "return_tensors": "pt"}
             if images:
                 proc_kwargs["images"] = images
@@ -702,6 +848,13 @@ class HFLocalModel(ContrastiveDecodingMixin, SpecialistRepairsMixin, Model):
             ttm = None
 
         extras: dict = {"attn_semantics": self.spec.attn_semantics.value}
+        if self.spec.loop is not None:
+            # hidden_states and attentions below hold one entry per layer EXECUTION, in
+            # this order (hidden_states has the embedding output first)
+            from evalrx.core.execution import execution_plan
+            from evalrx.models.backends.hf.discover import find_decoder_layers
+
+            extras["execution"] = execution_plan(model, len(find_decoder_layers(model)[0])).describe()
         if self.spec.vision is not None:
             image = getattr(inputs, "image", None) if isinstance(inputs, Inputs) else None
             video = getattr(inputs, "video", None) if isinstance(inputs, Inputs) else None
@@ -787,6 +940,8 @@ class HFLocalBackend(Backend):
             Capability.HIDDEN_STATES,
             Capability.ATTENTION,
             Capability.GRADIENTS,
+            Capability.LOOP_PASSES,
+            Capability.ROUTING,
         }
     )
 

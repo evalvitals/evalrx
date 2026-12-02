@@ -42,6 +42,9 @@ class LinearProbeAnalyzer(Analyzer):
     name = "linear_probe"
     requires = frozenset({Capability.HIDDEN_STATES})
     applies_to_modalities = frozenset({"text", "image"})
+    #: probes the trace's hidden states as the model produced them: the embedding, then one
+    #: per layer execution on a looped stack (``best_layer`` is then an execution)
+    execution_steps = True
 
     # max_cases sized for enriched batches (see LogitLensAnalyzer): the held-out
     # probe needs enough of the scarce FAIL class for a trustworthy accuracy
@@ -104,9 +107,11 @@ class LinearProbeAnalyzer(Analyzer):
 
         # -- collect features: one forward per case, all layers at `pos` ----
         feats, ys, ids = [], [], []
+        execution = None
         for case in labelled:
             trace = model.forward(case.inputs, capture={Capability.HIDDEN_STATES})
             hidden = trace.require(Capability.HIDDEN_STATES)
+            execution = (trace.extras or {}).get("execution")
             feats.append(torch.stack([h[self.pos].detach().float().cpu() for h in hidden]))
             ys.append(1.0 if case.label == Label.FAIL else 0.0)
             ids.append(case.id)
@@ -158,5 +163,6 @@ class LinearProbeAnalyzer(Analyzer):
                 "best_accuracy": per_layer_acc[best_layer],
                 "chance": 0.5,  # balanced accuracy baseline
                 "per_case": per_case,
+                **({"execution": execution} if execution else {}),
             },
         )

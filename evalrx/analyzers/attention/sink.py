@@ -41,6 +41,9 @@ class AttentionSinkAnalyzer(Analyzer):
     name = "attention_sink"
     requires = frozenset({Capability.ATTENTION})
     applies_to_modalities = frozenset({"text", "image"})
+    #: reads the trace's attention maps as the model produced them: one per layer execution
+    #: on a looped stack, where a depth is then a share of the executions
+    execution_steps = True
     signal_docs = {
         "sink_mass_mean": ("Attention on sink token", "Share of attention every query puts on the first token, averaged over heads and layers; high = attention parked on the sink instead of reading content."),
         "sink_mass_last_query": ("Answer token's sink share", "Share of the final prompt position's attention on the first token, averaged over heads and layers."),
@@ -58,9 +61,11 @@ class AttentionSinkAnalyzer(Analyzer):
         layer_sums: list[float] = []
         n_summed = 0
         first = None  # (n_layers, sink token) of the first analysed case
+        execution = None
         for case in cases.stratified_head(self.max_cases):
             trace = model.forward(case.inputs, capture={Capability.ATTENTION})
             attns = trace.require(Capability.ATTENTION)
+            execution = (trace.extras or {}).get("execution")
             per_layer, last_query = [], []
             for a in attns:
                 A = a.float().mean(0)                  # (seq, seq), head-averaged
@@ -96,5 +101,6 @@ class AttentionSinkAnalyzer(Analyzer):
                 "mean_sink_mass": mean_sink,
                 "per_layer_sink": per_layer_sink,
                 "per_case": per_case,
+                **({"execution": execution} if execution else {}),
             },
         )

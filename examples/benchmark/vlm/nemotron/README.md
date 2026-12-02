@@ -22,6 +22,9 @@ arguments, never a rebuild.
 | `pope_random` | POPE/coco_random | yes_no | 1000 | AoiDragon/POPE coco_pope_random @08d957b9 + COCO val2014 |
 | `pope_popular` | POPE/coco_popular | yes_no | 1000 | AoiDragon/POPE coco_pope_popular @08d957b9 + COCO val2014 |
 | `pope_adversarial` | POPE/coco_adversarial | yes_no | 1000 | AoiDragon/POPE coco_pope_adversarial @08d957b9 + COCO val2014 |
+| `charxiv_rq` | CharXiv/val_reasoning | exact_or_numeric | 1000 | princeton-nlp/CharXiv (val, reasoning questions), arXiv:2406.18521 |
+| `babyvision_choice` | BabyVision/choice | multiple_choice_letter | 135 | UniPat-AI/BabyVision (choice questions), arXiv:2601.06521 |
+| `babyvision_blank` | BabyVision/blank | item_sequence | 253 | UniPat-AI/BabyVision (blank questions), arXiv:2601.06521 |
 
 Data is frozen once per modality under the local directory `../_data/` (`<dataset>/manifest.json`
 + media), shared by all families of this modality; outputs go to

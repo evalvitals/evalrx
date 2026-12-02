@@ -4,8 +4,12 @@ Unlike ``ProbeAgent.probe``, nothing here selects, filters, backfills, caps or
 generates: the analyzer runs once on exactly the planned cases, and the
 outcome is typed instead of swallowed —
 
-* ``unsupported`` — a required capability or media slot is missing; checked
-  before anything runs, so no model call is spent;
+* ``unsupported`` — a required capability or media slot is missing, or the model's
+  architecture rules the analysis out (a looped stack it does not address, layers whose
+  side state a residual patch cannot carry, attention the tap cannot act on, heads that cannot
+  be told apart), or the analyzer's configuration has nothing to run on this model
+  (``Analyzer.config_gap``: a donor pass count the model does not offer); checked before
+  anything runs, so no model call is spent;
 * ``unfaithful`` — the edit mechanism's own self-check failed
   (:class:`~evalrx.analyzers._internals.attn_tap.FidelityError`);
 * ``failed`` — any other exception;
@@ -48,12 +52,76 @@ if TYPE_CHECKING:
     from evalrx.core.model import Model
 
 
+def _stack(model: Any) -> Any:
+    """The decoder stack of *model*, or ``None`` for a model without a local torch module
+    (or without a discoverable stack: nothing to say here)."""
+    loaded = getattr(model, "_loaded", None) if getattr(model, "_hf", True) is not None else None
+    module = loaded[0] if isinstance(loaded, tuple) else None
+    if module is None:
+        return None
+    try:
+        from evalrx.analyzers._internals.access import decoder_stack
+
+        return decoder_stack(module)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _residual_write_gap(model: Any) -> "str | None":
+    """Why a residual write cannot be complete on *model*'s decoder: its layers read state
+    besides their hidden state that the residual hooks do not know how to carry."""
+    stack = _stack(model)
+    if stack is None:
+        return None
+    from evalrx.analyzers._internals.carried import carried_state
+
+    return carried_state(stack)[1]
+
+
+def _attention_gap(analyzer: "Analyzer", model: Any) -> "str | None":
+    """Why the attention tap cannot act on *model*'s decoder: the analyzer's own refusal,
+    asked for before the run."""
+    from evalrx.analyzers._internals.access import check_editable_attention
+
+    try:
+        check_editable_attention(model, getattr(analyzer, "name", "this analyzer"), _stack(model))
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 def gate(analyzer: "Analyzer", model: Any, cases: "CaseBatch") -> "str | None":
     """Why *analyzer* cannot run here, or ``None`` when its preconditions hold."""
     have: frozenset = getattr(model, "capabilities", frozenset()) or frozenset()
     missing = sorted(c.value for c in set(getattr(analyzer, "requires", ())) - set(have))
     if missing:
         return f"model lacks capabilities {missing}"
+    from evalrx.core.analyzer import looped_stack_gap
+
+    gap = looped_stack_gap(analyzer, model)
+    if gap:
+        return gap
+    if getattr(analyzer, "writes_residual", False):
+        gap = _residual_write_gap(model)
+        if gap:
+            return gap
+    if getattr(analyzer, "taps_attention", False):
+        gap = _attention_gap(analyzer, model)
+        if gap:
+            return gap
+    if getattr(analyzer, "splits_heads", False):
+        stack = _stack(model)
+        if stack is not None:
+            from evalrx.analyzers._internals.heads import head_gap
+
+            gap = head_gap(stack)
+            if gap:
+                return gap
+    ask = getattr(analyzer, "config_gap", None)
+    if callable(ask):
+        gap = ask(model)
+        if gap:
+            return gap
     slots = set(getattr(analyzer, "requires_modalities", ()) or ())
     if slots and not any(getattr(c.inputs, s, None) is not None for c in cases for s in slots):
         return f"no planned case fills a {sorted(slots)} slot"
