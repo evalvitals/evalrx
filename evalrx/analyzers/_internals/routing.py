@@ -25,6 +25,12 @@ the transformers 5 blocks do (``_, weights, chosen = gate(x)`` and then
 bare linear router's scores cannot be redirected this way
 (:func:`routing_write_gap`). Every written step is checked: the layer's experts
 module must have been called with the very tensors that were written.
+
+An edit that names experts the router did not choose (:func:`send_to_next`)
+needs the order the router picks in, which is not always the order of the
+scores it returns (:func:`pick_order`). The order is rebuilt from the router's
+own parts and checked against its choice at every edited row; a router that
+picks by a rule this module does not rebuild is refused there.
 """
 
 from __future__ import annotations
@@ -206,6 +212,27 @@ def routing_capture(model: "Model", analyzer: str = "this analyzer", raw: bool =
 # -- the write side ----------------------------------------------------------------------------
 
 
+def pick_order(router: Any, logits: Any) -> Any:
+    """What *router* takes its ``top_k`` largest of, for the scores *logits* it returned:
+    ``(rows, n_experts)`` float32.
+
+    A router with a per-expert correction (``e_score_correction_bias``: Inkling 2 loop,
+    DeepSeek-V3) picks by its scoring function of the scores plus the correction, so its
+    best raw scores are not always the chosen ones. Any other router here picks by a softmax
+    of the scores, which keeps their order. Whether the result is the order the router
+    really used is for the caller to check against its choice (:func:`send_to_next` does):
+    a router can restrict the pick further (DeepSeek-V3 picks within the best groups).
+    """
+    import torch
+
+    scores = logits.detach().float().reshape(-1, logits.shape[-1])
+    bias = getattr(router, "e_score_correction_bias", None)
+    if bias is None:
+        return scores
+    score_fn = getattr(router, "score_fn", None) or torch.sigmoid
+    return score_fn(scores) + bias.detach().to(scores.device, scores.dtype)
+
+
 @dataclass
 class RouterCall:
     """What a router returned for one layer execution, as its layer is about to use it."""
@@ -214,6 +241,12 @@ class RouterCall:
     logits: Any    # (rows, n_experts): the router's score of every expert, as returned
     weights: Any   # (rows, top_k): the factor each chosen expert's output is multiplied by, as returned
     chosen: Any    # (rows, top_k) long: the experts each row was sent to
+    router: Any = None   # the router module (``None``: it picked by the scores it returned)
+
+    def order(self) -> Any:
+        """``(rows, n_experts)`` float32: what the router took its ``top_k`` largest of
+        (:func:`pick_order`)."""
+        return pick_order(self.router, self.logits)
 
 
 #: An edit of one router call: the ``(weights, chosen)`` the layer is to use instead (new
@@ -256,9 +289,13 @@ def switch_off(positions: "Sequence[int]") -> RoutingEdit:
 
 def send_to_next(positions: "Sequence[int]") -> RoutingEdit:
     """The tokens at *positions* are sent to the experts the router ranked just below the
-    ones it chose (the next ``top_k`` by its scores, best first), with the factors of the
-    original choice in the same order of strength. The size of the write stays what it was;
-    only which experts do the work changes."""
+    ones it chose (the next ``top_k`` in the order it picks in, best first:
+    :meth:`RouterCall.order`), with the factors of the original choice in the same order of
+    strength. The size of the write stays what it was; only which experts do the work changes.
+
+    ``ValueError`` when the router's own choice at one of these rows is not the ``top_k``
+    of that order (ties apart): the router picks by a rule this module does not rebuild, and
+    "the experts just below" would name the wrong ones."""
 
     def edit(call: RouterCall) -> "tuple[Any, Any]":
         import torch
@@ -267,10 +304,18 @@ def send_to_next(positions: "Sequence[int]") -> RoutingEdit:
         if n < 2 * k:
             raise ValueError(f"the router chooses {k} of {n} experts: there are not {k} others to send a token to")
         rows = _rows(call, positions)
-        scores = call.logits.reshape(-1, n)[rows].float().clone()
-        scores.scatter_(1, call.chosen[rows], float("-inf"))
+        own = call.chosen[rows]
+        order = call.order()[rows]
+        rest = order.scatter(1, own, float("-inf"))
+        if rows.numel():
+            off = order.gather(1, own).min(dim=-1).values < rest.max(dim=-1).values
+            if bool(off.any()):
+                raise ValueError(
+                    f"the router of step {call.step} ({type(call.router).__name__}) did not choose the {k} best "
+                    f"experts of the order rebuilt for it at {int(off.sum())} of {int(rows.numel())} rows; it "
+                    "picks by another rule, so the experts ranked just below its choice cannot be named")
         weights, chosen = call.weights.clone(), call.chosen.clone()
-        chosen[rows] = torch.topk(scores, k, dim=-1).indices
+        chosen[rows] = torch.topk(rest, k, dim=-1).indices
         weights[rows] = call.weights[rows].sort(dim=-1, descending=True).values
         return weights, chosen
 
@@ -385,7 +430,7 @@ def routing_override(model: "Model", edits: "Mapping[int, RoutingEdit]",
             if not _returns_choice(output):
                 raise ValueError(f"{analyzer}: the router of step {step} returned its scores only; its "
                                  "routing cannot be rewritten by a hook on the router")
-            call = RouterCall(step=step, logits=output[0], weights=output[1], chosen=output[2])
+            call = RouterCall(step=step, logits=output[0], weights=output[1], chosen=output[2], router=_module)
             session.applied.add(step)
             new = edits[step](call)
             if new is None:

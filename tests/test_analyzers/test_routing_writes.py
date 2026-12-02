@@ -6,8 +6,10 @@ their router's choice (transformers 5: a plain Qwen3-MoE, a Qwen3.5-MoE with a s
 expert, a looped Inkling 2 loop):
 
 * the override against measurements that do not use it: experts switched off is the block's
-  output without the routed part; the next-best experts are the ones the scores rank below
-  the choice; a forced row is the donor's;
+  output without the routed part; the next-best experts are the ones the router ranks below
+  its choice, in the order it picks in (a router with a per-expert correction does not pick
+  by the scores it returns), and a router that picks by another rule is refused; a forced
+  row is the donor's;
 * it acts on the execution steps and token rows it was given and nowhere else, checks that
   each written choice reached the experts, and leaves nothing on the model;
 * a router that returns its scores only is refused before any forward;
@@ -25,6 +27,7 @@ transformers = pytest.importorskip("transformers")
 from evalrx.analyzers._internals.routing import (  # noqa: E402
     force_rows,
     keep_rows,
+    pick_order,
     routing_capture,
     routing_override,
     routing_write_gap,
@@ -180,6 +183,76 @@ def test_the_next_best_experts_are_the_ones_ranked_below_the_choice(moe):
         assert torch.allclose(after.weights[row], before.weights[row].sort(descending=True).values, atol=1e-6)
     # step 0 reads the same states in both runs; the rewritten rows change what follows
     assert not torch.equal(used[1].logits, clean[1].logits)
+
+
+def test_the_next_best_experts_follow_the_order_a_corrected_router_picks_in():
+    """The Inkling 2 loop router picks the largest of ``score_fn(scores) + correction``. With a
+    correction that is not zero (it is zero in a fresh tiny model, never in released weights)
+    the experts just below its choice are the next ones of that order, not of the scores."""
+    if not HAS_INKLING_LOOP:
+        pytest.skip("transformers has no Inkling 2 loop class (needs >= 5.24)")
+    model = TinyVLM("inkling2_loop")
+    generator = torch.Generator().manual_seed(3)
+    for layer in _layers(model):
+        with torch.no_grad():
+            layer.mlp.gate.e_score_correction_bias.copy_(torch.rand(8, generator=generator) - 0.5)
+    inputs = _batch(1)[0].inputs
+    with routing_capture(model, "t", raw=True) as session:
+        model.forward(inputs, capture=set())
+        plan, steps = session.stack.plan, session.router_steps
+        clean = session.take()
+    rows = [0, 4, 7]
+    n_reordered = n_other_than_by_scores = 0
+    for step in (steps[0], plan.step_of(2, 1), steps[-1]):                  # one of them a later pass
+        gate = _layers(model)[plan.layer_of(step)].mlp.gate
+        before = clean[step]
+        order = torch.sigmoid(before.logits) + gate.e_score_correction_bias    # by hand
+        assert torch.equal(pick_order(gate, before.logits), order)
+        # the correction decides the choice: it is the top of the order, not always of the scores
+        assert torch.equal(before.chosen.sort(-1).values, order.topk(2).indices.sort(-1).values)
+        n_reordered += int((before.chosen.sort(-1).values != before.logits.topk(2).indices.sort(-1).values)
+                           .any(-1).sum())
+        with routing_override(model, {step: send_to_next(rows)}, "t") as override, \
+                routing_capture(model, "t") as session:
+            model.forward(inputs, capture=set())
+            override.verify()
+            after = session.take()[step]
+        for row in rows:
+            own = set(before.chosen[row].tolist())
+            ranked = [e for e in order[row].argsort(descending=True).tolist() if e not in own]
+            by_scores = [e for e in before.logits[row].argsort(descending=True).tolist() if e not in own]
+            assert after.chosen[row].tolist() == ranked[:2]
+            n_other_than_by_scores += ranked[:2] != by_scores[:2]
+    assert n_reordered and n_other_than_by_scores                          # the case the scores get wrong
+
+
+def test_a_router_that_picks_by_another_rule_is_refused_for_the_next_best(moe):
+    inputs = _batch(1)[0].inputs
+    router = _layers(moe)[0].mlp.gate
+    assert torch.equal(pick_order(None, torch.ones(3, 8)), torch.ones(3, 8))
+    # a router whose choice is not the best of the order rebuilt for it (one that picks within
+    # groups of experts, say): here it hands its layer the two it scored lowest
+    handle = router.register_forward_hook(
+        lambda _m, _a, out: (out[0], out[1], out[0].float().topk(2, largest=False).indices))
+    try:
+        with pytest.raises(ValueError, match=r"did not choose the 2 best experts .* at 2 of 2 rows"):
+            _logits(moe, inputs, {0: send_to_next([0, 4])})
+        _logits(moe, inputs, {0: switch_off([0, 4])})                       # an edit that names no other expert
+    finally:
+        handle.remove()
+    # scores that tie at the cut: whichever of them the router took is its choice
+    tied = TinyVLM(moe.family)
+    with torch.no_grad():
+        _layers(tied)[0].mlp.gate.weight.zero_()
+    with routing_override(tied, {0: send_to_next([0, 4])}, "t") as override, routing_capture(tied, "t") as session:
+        tied.forward(inputs, capture=set())
+        override.verify()
+        used = session.take()[0]
+    with routing_capture(tied, "t") as session:
+        tied.forward(inputs, capture=set())
+        own = session.take()[0]
+    for row in (0, 4):
+        assert not set(used.chosen[row].tolist()) & set(own.chosen[row].tolist())
 
 
 def test_a_forced_row_is_the_donors_and_ones_own_rows_change_nothing(moe):

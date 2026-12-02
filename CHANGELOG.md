@@ -6,6 +6,33 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed — `send_to_next` names the experts the router ranks below its choice, in the order it picks in
+
+- `send_to_next` (the `next` rewrite of `expert_knockout`) took the next `top_k` experts by the
+  scores a router returns. A router with a per-expert correction (`e_score_correction_bias`:
+  Inkling 2 loop, DeepSeek-V3) picks by its scoring function of the scores plus the
+  correction, so on such a model the tokens were sent to other experts than the ones just
+  below the choice. It now ranks by `pick_order(router, scores)`, and `RouterCall` carries
+  the router module.
+- The rebuilt order is checked at every edited row: the router's own choice has to be its
+  `top_k` (ties apart), otherwise the edit raises. A router that restricts its pick further
+  (DeepSeek-V3 picks within the best groups of experts) is refused there instead of being
+  given wrong experts.
+- What changes: `ek_next_*`, `ek_specificity_*` and `ek_next_flips` on models whose router
+  has a correction. Routers that pick by a softmax of their scores (Qwen3-MoE, Qwen3.5-MoE)
+  get the same experts as before; `off` readings, `routing_patching` and `router_usage` do
+  not use the order.
+- Measured on real weights. TML-d24-varloop-research (ChartQA, 3 passes, 26 FAIL + 26 PASS;
+  largest correction 0.98): against a second implementation with its own hooks the `next`
+  readings disagreed in 467 band values (three bands) and 156 (one band) before and in
+  none after (3,074 checks over both runs, largest difference 9.5e-5); the two rules name sets of experts that overlap 0.49
+  (Jaccard). The readings moved little: mean `ek_next_last` 3.33 to 3.36, `ek_next_media`
+  0.41 to 0.38, `ek_next_text` 1.50 to 1.47, and the answer still changes under some `next`
+  rewrite in all 52 cases. Qwen3.6-35B-A3B (CharXiv, 4 cases): every reading equal to the
+  one before.
+- The tiny Inkling 2 loop model of the tests has a correction of zero, which is why the
+  tests did not see this; the new test sets one.
+
 ### Added — vision reasoning datasets: `charxiv_rq`, `babyvision_choice`, `babyvision_blank`
 
 - `charxiv_rq`: the reasoning question of each of the 1,000 charts of the CharXiv validation
