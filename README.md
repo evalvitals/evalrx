@@ -1,133 +1,109 @@
+<div align="center">
+
 # EvalRX
 
-EvalRX helps you find why a model fails, test the explanation on held-out data, and repair the model. It is designed for open-weight models and also supports API-based evaluation.
+### See why your model fails — and verify what fixes it.
 
-[Documentation](https://evalvitals.github.io/evalrx/overview/) · [Demo](https://evalvitals.github.io/evalrx/demo/) · [Examples](examples/README.md) · [Paper](https://arxiv.org/pdf/2610.25767)
+[![Demo report](https://img.shields.io/badge/Demo_report-live-39A96B?style=for-the-badge)](https://evalvitals.github.io/evalrx/demo/)
+[![PyPI package](https://img.shields.io/pypi/v/evalrx?label=PyPI%20package&color=3D8DFF&style=for-the-badge)](https://pypi.org/project/evalrx/)
 
-## How it works
+[![Paper](https://img.shields.io/badge/arXiv-paper-b31b1b.svg)](https://arxiv.org/pdf/2610.25767)
+[![Python versions](https://img.shields.io/pypi/pyversions/evalrx?color=3D8DFF)](https://pypi.org/project/evalrx/)
+[![Docs](https://img.shields.io/badge/docs-live-3D8DFF)](https://evalvitals.github.io/evalrx/overview/)
+[![CI](https://github.com/evalvitals/evalrx/actions/workflows/ci.yml/badge.svg)](https://github.com/evalvitals/evalrx/actions/workflows/ci.yml)
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-39A96B)](LICENSE)
 
-EvalRX runs an agent-led loop:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/figures/model-health-teaser-dark.svg">
+  <img src="docs/assets/figures/model-health-teaser.svg" alt="A model-health signal enters a loop that probes, explains, verifies, and repairs the model." width="720">
+</picture>
 
-1. **Probe** evaluation results and collect failing cases.
-2. **Explore** the data and form hypotheses about the failures.
-3. **Verify** each hypothesis on a held-out split that exploration never used.
-4. **Repair** the prompt, inference process, model internals, or weights.
-5. **Re-test** every fix against the unchanged baseline.
+[Quickstart](docs/getting_started.md) · [Examples](examples/README.md) · [GitHub](https://github.com/evalvitals/evalrx)
 
-Only a fix that wins on held-out cases is accepted. A run may also end inconclusive. You choose the question and the maximum repair level; the loop runs unattended between them.
+</div>
 
-[Full-loop quickstart](docs/quickstart.md#diagnosis-loop) · [Intervention guide](docs/intervention.md)
+EvalRX turns case-level evaluation results into verified failure diagnoses. It finds candidate patterns, tests hypotheses on held-out data, and can validate repairs against the unchanged model.
 
-## Quickstart
+## See a real run
 
-Install EvalRX:
+<div align="center">
+
+[![A real EvalRX run: probing through repair on Gemma-4-E2B and MMAU](https://raw.githubusercontent.com/evalvitals/evalvitals-pages/main/docs/assets/videos/evalrx-final.gif)](https://evalvitals.github.io/evalrx/demo/)
+
+**256 cases → 162 failures → 25 repaired, 0 broken.**<br>
+A real 20-minute run, replayed in 81 seconds.
+
+[Browse the reports](https://evalvitals.github.io/evalrx/demo/) · [Watch the full video](https://github.com/evalvitals/evalvitals-pages/blob/main/docs/assets/videos/final.mp4)
+
+</div>
+
+## Run the demo
+
+You need Python 3.11+ and an installed, authenticated coding-agent CLI. No subject model, model weights, or GPU are needed.
 
 ```bash
 pip install evalrx
+evalrx demo --backend codex --serve-report
 ```
 
-Analyze a file or directory of JSON/JSONL evaluation results:
+Replace `codex` with `claude_code`, `opencode`, `gemini_cli`, `kimi_cli`, or `antigravity` if needed. The CLI provider may charge for model usage.
+
+The demo analyzes 120 real VLM evaluation rows, reserves 40% for held-out confirmation, and writes `evalrx_demo_output/report.html`. [How to read the report →](docs/getting_started.md#read-the-result)
+
+## Use your own results
+
+Provide JSON or JSONL with one flat record per evaluated case. Include an outcome and any signals you want to investigate; field names are flexible.
+
+```jsonl
+{"case_id":"case-001","item_id":"item-001","prediction":"yes","expected":"no","outcome":"FAIL","category":"negation"}
+{"case_id":"case-002","item_id":"item-002","prediction":"42","expected":"42","outcome":"PASS","category":"arithmetic"}
+```
 
 ```bash
-evalrx explore ./results \
+evalrx explore ./results.jsonl \
   --backend codex \
-  -q "What distinguishes failed cases from successful ones?" \
+  --outcome-col outcome \
+  --group-col item_id \
+  --holdout-frac 0.4 \
+  --holdout-confirm \
   --serve-report
 ```
 
-Replace `codex` with `claude_code`, `opencode`, `gemini_cli`, `kimi_cli`, or `antigravity` if needed. The selected coding-agent CLI must be installed and authenticated separately.
+Use `--group-col` when several rows come from the same underlying item; omit it when rows are independent. Add `-q "Your analysis question"` to focus the investigation. [Input guide →](docs/getting_started.md#use-your-own-results)
 
-To re-test findings on unseen rows, add `--holdout-frac 0.4 --holdout-confirm`. Use `--group-col` when multiple rows come from the same item. See [held-out confirmation](https://evalvitals.github.io/evalrx/holdout_confirmation/).
+## What you get
 
-Open an existing report or export a standalone HTML file:
+- **Candidate failure patterns** found by agent-written analysis code.
+- **Falsifiable hypotheses**, not just narrative explanations.
+- **Held-out verdicts** from rows the analysis never used.
+- **An auditable report** with records, figures, tables, and the code that ran.
 
-```bash
-evalrx serve evalrx_explore_output
-evalrx report evalrx_explore_output --out report.html
-```
+A proposed hypothesis is not automatically a verified finding. An inconclusive result is valid and preferable to an unsupported repair.
 
-Each run writes an auditable output bundle:
+## How the full loop works
 
-```text
-evalrx_explore_output/
-├── exploratory_report.json   # observations, signals, and hypotheses
-├── records.json              # normalized records used by the analysis
-├── figures/                  # generated charts
-├── tables/                   # analysis-ready tables
-└── analysis.py               # generated code that was executed
-```
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/figures/loop-diagram-dark.svg">
+  <img src="docs/assets/figures/loop-diagram.svg" alt="Probe, Explore, and Diagnose feed held-out Verify. Supported mechanisms reach Repair; only fixes that beat the baseline are accepted." width="900">
+</picture>
+</div>
 
-See the [CLI reference](docs/cli.md) for all commands.
+**Probe → Explore → Verify → Repair → Re-test.** A rejected hypothesis returns to probing. A repair is accepted only when it beats the unchanged baseline on held-out cases; you control the maximum repair level.
 
-## Installation options
+[Full-loop guide](docs/quickstart.md#diagnosis-loop) · [Intervention guide](docs/intervention.md)
 
-The core package does not require Torch. Install extras only when needed:
+## Go further
 
-```bash
-pip install "evalrx[api]"         # OpenAI-compatible and API models
-pip install "evalrx[local]"       # local Hugging Face models and Torch
-pip install "evalrx[jax]"         # JAX adapter
-pip install "evalrx[finetune]"    # LoRA fine-tuning with peft
-pip install "evalrx[viz,stats]"   # plots and inferential statistics
-```
-
-The full extras list is in [`pyproject.toml`](pyproject.toml). For development:
-
-```bash
-pip install -e ".[dev]"
-pytest -m "not gpu"
-```
-
-Colab examples are in [examples/colab](examples/colab/README.md).
-
-## Supported models
-
-Built-in benchmark configurations cover:
-
-- Qwen 3.5 and Qwen 3 Omni
-- Gemma 4
-- Nemotron 3 Nano and Nemotron 3 Nano Omni
-- Gemini 2.5 and 3.x
-
-Open-weight models can use an OpenAI-compatible endpoint (`--backend endpoint`) or run locally (`--backend hf_local`). Gemini uses `--backend gemini` with `GEMINI_API_KEY`.
-
-See [examples/benchmark](examples/benchmark/README.md) for model keys, modalities, datasets, hardware requirements, and run commands.
-
-## Repair levels
-
-Repairs are ordered by how deeply they change the system. The default ceiling is **L2**; EvalRX does not raise it automatically.
-
-| Level | Repair |
-|---|---|
-| L1 | Prompt and instruction rewrites |
-| L2 | Multi-call inference, tools, and aggregation around an unchanged model |
-| L3a | Read model internals, such as attention-guided cropping or contrastive decoding |
-| L3b | Modify model internals, such as attention reweighting or activation steering |
-| L4 | Fine-tuning or weight-space edits |
-
-L3b and L4 require open weights. API backends support repairs up to L2. See [Intervention & Verification](docs/intervention.md) and [Weight Edits & Probe Tools](docs/wsp_and_probe_tools.md) for details and limitations.
-
-## Use as a library
-
-Analyzers share the same interface:
-
-```python
-from evalrx import Capability, compose
-from evalrx.analyzers.attention.summary import AttentionAnalyzer
-
-model = compose("qwen2.5-7b-instruct", "hf_local", want={Capability.ATTENTION})
-result = AttentionAnalyzer(layer=-1, top_k=5).run(model, "The Eiffel Tower is in")
-print(result.summary())
-```
-
-Analyzers can also run as agent tools. `ProbeToolbox` describes available probes, checks their inputs, and explains when a probe cannot run. See the [analyzer guide](docs/analyzers.md), [architecture guide](docs/architecture.md), and [probe tools guide](docs/wsp_and_probe_tools.md#probe-tools).
+- [Analyzer library](docs/analyzers.md) and [Python API examples](docs/quickstart.md#bring-your-own-model)
+- [Benchmark models and datasets](examples/benchmark/README.md)
+- [CLI reference](docs/cli.md) and [installation extras](pyproject.toml)
+- [More examples](examples/README.md) and [roadmap](docs/roadmap.md)
 
 ## Project status
 
-EvalRX is an early-stage research toolkit. Interfaces may change, and some examples require model weights, a GPU, or an external coding-agent CLI.
-
-Bug reports, reproducible failure cases, analyzer contributions, and evaluation integrations are welcome. Development plans are in the [roadmap](docs/roadmap.md).
+EvalRX is an early-stage research toolkit. Interfaces may change, and some advanced examples require model weights, a GPU, or an external coding-agent CLI. Bug reports, reproducible failure cases, and contributions are welcome.
 
 ## License
 
-[PolyForm Noncommercial License 1.0.0](LICENSE). Noncommercial use is permitted under its terms. Third-party components remain subject to their respective licenses.
+[PolyForm Noncommercial License 1.0.0](LICENSE). Third-party components remain subject to their respective licenses.
