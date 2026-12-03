@@ -36,6 +36,8 @@ Raw findings (JSON):
   Vision/agent: attention_sink / hallucination / loop / ignored_obs / language_prior_bias
   White-box media flow: visual_neglect / audio_neglect / insufficient_visual_attention /
     visual_information_loss / mislocalized_attention / late_suppression
+  Looped block / expert routing (only when the model has one): unsettled_iteration /
+    over_iteration / expert_misrouting / expert_dependence / media_misrouting
   Text reasoning: computation_slip / chain_break / knowledge_gap / selection_failure /
     overthinking / brittleness / memorization / self_correction_failure
   Harness (suspect these before any mechanism): answer_extraction / truncation /

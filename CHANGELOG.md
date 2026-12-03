@@ -6,6 +6,36 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — the judge-driven diagnosis sees a looped or routed model's own probes
+
+A first judge-driven run on a looped mixture-of-experts model (TML-d24-varloop, CharXiv)
+went through M1 to M4 without one loop or routing probe: the judge was never shown them
+and was never told what the model is. Three changes, none of which alters a run on a
+plain dense model.
+
+- **Ranking.** `StrategyProbe.select` ranked by the batch's modalities and left every
+  other compatible analyzer to an alphabetical tail, so `loop_contrast`, `pass_lens`,
+  `pass_patching`, `router_usage`, `expert_knockout` and `routing_patching` sat past the
+  12 probes `list_probes` shows. `_ARCH_PRIORITY` lists them per capability
+  (`LOOP_PASSES`, `ROUTING`) and `select` alternates them with the modality ranking from
+  the second place on, one of each capability in turn; a pinned list
+  (`priority_override`) is not widened. New failure-mode tags route M3 hypotheses to
+  them: `unsettled_iteration`, `over_iteration`, `expert_misrouting`,
+  `expert_dependence`, `media_misrouting` (listed in the M3 prompt).
+- **Protocol.** `runner.with_architecture` appends what the loaded model is to the
+  protocol's description and puts the same facts under `metadata["architecture"]`: the
+  looped block's layers, the pass count of the run and the counts offered, the layer
+  executions of one forward, the routers' layers, experts and top-k. Counts are read off
+  the live module; a served model gets what its spec says.
+- **Availability.** The catalog listed a probe as runnable when the model had its
+  capabilities. The Inkling 2 loop specs have attention maps and no editable attention,
+  so `attention_knockout`, `attention_sensitivity`, `attention_temperature` and
+  `generic_attention` were listed, chosen, and refused at their first case. The model
+  side of the triage's `gate` is now `triage.executor.model_gap`, and
+  `probing.pre_run_gap` asks it for `availability`, the router's listing and the probe
+  agent's own selection (`_offerable`). It refuses on what it finds in the model's
+  modules, so a scripted or served model's listing is unchanged.
+
 ### Added — triage layers for `expert_knockout` and `routing_patching` (`rules-7`)
 
 The two analyzers that rewrite a mixture-of-experts model's routing were run by hand so

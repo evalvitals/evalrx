@@ -24,6 +24,7 @@ Usage::
 from __future__ import annotations
 
 from enum import Enum
+from itertools import zip_longest
 from typing import TYPE_CHECKING, Any, Iterable
 
 from evalrx.core.capability import Capability
@@ -136,6 +137,37 @@ _FAILURE_MODE_TO_ANALYZERS: dict[str, list[str]] = {
     "memorization":              ["contamination_score", "perturbation_battery"],
     "contamination":             ["contamination_score"],
     "semantic_uncertainty":      ["self_consistency"],
+    # Architecture mechanisms: a looped block whose pass count can be set, and
+    # experts chosen per token by a router. Each tag names what its analyzers can
+    # falsify: has the answer not settled at the run's pass count (more passes
+    # change it), did later passes move away from a right answer, do failing
+    # cases' tokens go to other experts, does the answer lean on the experts the
+    # router chose, is the media's effect carried by which experts are chosen.
+    "unsettled_iteration":       ["loop_contrast", "pass_lens"],
+    "over_iteration":            ["pass_lens", "loop_contrast", "pass_patching"],
+    "expert_misrouting":         ["router_usage", "expert_knockout"],
+    "expert_dependence":         ["expert_knockout", "router_usage"],
+    "media_misrouting":          ["routing_patching", "router_usage", "expert_knockout"],
+}
+
+# Per-CAPABILITY priority for what a model's architecture adds: probes that only
+# exist because the model loops over a block (LOOP_PASSES: its pass count can be
+# set) or routes tokens to experts (ROUTING). Each list goes from the cheapest
+# reading to the most specific write. ``select`` weaves them into the slot
+# ranking (see :func:`_weave`): without an entry here they are "compatible, not
+# in the priority list", sort into the alphabetical tail, and a capped listing
+# never shows a looped or routed model the probes written for it.
+_ARCH_PRIORITY: dict[Capability, list[str]] = {
+    Capability.LOOP_PASSES: [
+        "loop_contrast",                          # black-box: does the answer change with the pass count?
+        "pass_lens",                              # at which pass the answer forms, and whether it is settled
+        "pass_patching",                          # which positions carry what the pass count changes
+    ],
+    Capability.ROUTING: [
+        "router_usage",                           # read-only: which experts the tokens are sent to
+        "expert_knockout",                        # does the answer lean on the experts the router chose?
+        "routing_patching",                       # is the media's effect carried by the choice of experts?
+    ],
 }
 
 # Per-SLOT ordered priority: high → low diagnostic value for false attribution.
@@ -243,6 +275,35 @@ def _compose(slots: "Iterable[str]") -> "list[str]":
     for slot in slots:
         ordered.extend(_SLOT_PRIORITY.get(slot, ()))
     return list(dict.fromkeys(ordered))
+
+
+def _architecture_probes(model: "Model") -> "list[str]":
+    """The :data:`_ARCH_PRIORITY` lists of the capabilities *model* has, taken in turn.
+
+    One probe per capability, then the next of each: a looped mixture-of-experts
+    model gets its cheapest loop probe and its cheapest routing probe before the
+    second of either.
+    """
+    capabilities: frozenset = getattr(model, "capabilities", None) or frozenset()
+    lists = [names for capability, names in _ARCH_PRIORITY.items() if capability in capabilities]
+    return [name for group in zip_longest(*lists) for name in group if name is not None]
+
+
+def _weave(ranked: "list[str]", extra: "list[str]") -> "list[str]":
+    """*ranked* with one name of *extra* after each of its first ``len(extra)`` places.
+
+    The slot ranking keeps its first place (the grounding or hygiene step every
+    later reading depends on) and its order; the architecture probes keep theirs.
+    Alternating instead of prepending or appending is what lets a capped
+    selection hold both: six architecture probes in front would fill a cap of
+    six by themselves, and behind an image run's list they start at place 18.
+    """
+    woven: list[str] = []
+    for index, name in enumerate(ranked):
+        woven.append(name)
+        if index < len(extra):
+            woven.append(extra[index])
+    return woven + extra[len(ranked):]
 
 
 def get_analyzer_catalog(model: "Model") -> dict[str, str]:
@@ -407,8 +468,10 @@ class StrategyProbe:
 
         Returns:
             Ordered list of registered analyzer names.  Hint-matched items
-            come first, then the standard priority-list items, then remaining
-            compatible analyzers sorted alphabetically.
+            come first, then the standard priority-list items with the probes
+            of the model's architecture (a looped block, expert routing)
+            alternating from the second place, then remaining compatible
+            analyzers sorted alphabetically.
         """
         compatible = set(registry.analyzers.names_compatible_with(model))
         compatible -= self.slot_starved(compatible, data, model)
@@ -431,6 +494,9 @@ class StrategyProbe:
             )
             priority = _compose((["agent"] if agent_leads else []) + media + ["text"])
             ranked = [name for name in priority if name in compatible]
+            architecture = [name for name in _architecture_probes(model)
+                            if name in compatible and name not in ranked]
+            ranked = _weave(ranked, architecture)
             ranked += sorted(compatible - set(ranked))
 
         if hint_failure_modes:

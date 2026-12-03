@@ -484,6 +484,116 @@ def _arch_state(model, spec) -> dict[str, Any]:
     return {"loop_passes": read() if callable(read) else None}
 
 
+def _arch_facts(model, spec) -> dict[str, Any]:
+    """What is particular about the loaded model's architecture, as plain data: ``"loop"`` for a
+    looped spec (the pass count of this run, the counts the checkpoint offers and, on a local
+    model, the block's first and last layer, the stack's layer count and the layer executions of
+    one forward) and ``"routing"`` for a mixture-of-experts spec (on a local model: how many
+    layers have a router, the experts per layer and how many a token is sent to). ``{}`` on a
+    plain dense decoder. Counts are read off the live module; one the module does not state is
+    left out, never guessed."""
+    model = getattr(model, "inner_model", model)   # a deployed pipeline (--baseline-spec) wraps the model
+    looped, routed = spec.loop is not None, bool(getattr(spec, "is_moe", False))
+    if not (looped or routed):
+        return {}
+    stack = None
+    if getattr(model, "_hf", True) is not None:
+        try:
+            from evalrx.analyzers._internals.access import decoder_stack, torch_module
+
+            stack = decoder_stack(torch_module(model))
+        except Exception:  # noqa: BLE001 - a served model, or a stack nothing here can find
+            stack = None
+    facts: dict[str, Any] = {}
+    if looped:
+        read = getattr(model, "loop_passes", None)
+        loop: dict[str, Any] = {"passes": read() if callable(read) else None, "choices": list(spec.loop.choices)}
+        if stack is not None and stack.plan.looped:
+            plan = stack.plan
+            loop.update(first_layer=plan.loop_start, last_layer=plan.loop_end - 1, n_layers=plan.n_layers,
+                        n_steps=plan.n_steps)
+        facts["loop"] = loop
+    if routed:
+        routing: dict[str, Any] = {}
+        if stack is not None:
+            from evalrx.analyzers._internals.routing import DEFAULT_ROUTER_PATH
+
+            path = getattr(getattr(spec, "module_paths", None), "router", None) or DEFAULT_ROUTER_PATH
+            routers = []
+            for layer in stack.layers:
+                module = layer
+                for part in path.split("."):
+                    module = getattr(module, part, None)
+                    if module is None:
+                        break
+                routers.append(module)
+            found = [r for r in routers if r is not None]
+            if found:
+                routing = {"router_layers": len(found), "n_layers": len(routers)}
+                for key, names in (("n_experts", ("num_experts", "n_experts", "out_features")),
+                                   ("top_k", ("top_k", "num_experts_per_tok"))):
+                    values = {next((int(v) for v in (getattr(r, n, None) for n in names)
+                                    if isinstance(v, int) and v > 0), None) for r in found}
+                    if len(values) == 1 and None not in values:   # one count for every router, stated by it
+                        routing[key] = values.pop()
+        facts["routing"] = routing
+    return facts
+
+
+def _arch_note(facts: dict[str, Any]) -> str:
+    """:func:`_arch_facts` as the sentences a run's protocol carries (``""`` for no facts), so
+    whoever reads the protocol, the judge first, knows the model loops over a block or routes its
+    tokens to experts: the probes for those mechanisms are listed for such a model, and nothing
+    else in the protocol says why."""
+    parts: list[str] = []
+    loop = facts.get("loop")
+    if loop is not None:
+        passes, choices = loop.get("passes"), loop["choices"]
+        runs = f"runs {passes} time{'s' if passes != 1 else ''} per token in this run" if passes else \
+            "runs several times per token"
+        if "first_layer" in loop:
+            block = (f"layers {loop['first_layer']} to {loop['last_layer']} (counted from 0) of its "
+                     f"{loop['n_layers']} decoder layers form one block that {runs} "
+                     f"({loop['n_steps']} layer executions per forward)")
+        else:
+            block = f"one block of its decoder layers {runs}"
+        offered = (f"the checkpoint can run the block {_listed(choices)} times" if len(choices) > 1
+                   else "the number of passes is fixed")
+        parts.append(f"The model is a looped transformer: {block}; {offered}.")
+    routing = facts.get("routing")
+    if routing is not None:
+        if "router_layers" in routing:
+            where = ("each of its" if routing["router_layers"] == routing["n_layers"]
+                     else f"{routing['router_layers']} of its") + f" {routing['n_layers']} decoder layers"
+            experts = (f"{routing['top_k']} of {routing['n_experts']} experts"
+                       if "top_k" in routing and "n_experts" in routing else "a few of the layer's experts")
+            parts.append(f"The model is a mixture-of-experts model: in {where} a router sends every token "
+                         f"to {experts}.")
+        else:
+            parts.append("The model is a mixture-of-experts model: its layers send every token to a few "
+                         "experts chosen by a router.")
+    return " ".join(parts)
+
+
+def _listed(values: list) -> str:
+    """``1, 2 or 3`` for ``[1, 2, 3]``."""
+    words = [str(v) for v in values]
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " or " + words[-1]
+
+
+def with_architecture(protocol, model, spec):
+    """*protocol* with the loaded model's architecture facts: the sentences of :func:`_arch_note`
+    after its description and the facts under ``metadata["architecture"]``. Unchanged for a plain
+    dense decoder."""
+    facts = _arch_facts(model, spec)
+    if not facts:
+        return protocol
+    from dataclasses import replace
+
+    return replace(protocol, description=f"{protocol.description} {_arch_note(facts)}",
+                   metadata={**protocol.metadata, "architecture": facts})
+
+
 def label_samples(task: T.Task, args) -> int:
     """Answers Stage 0 draws per case. A sampling model can answer one case
     both ways, so a single answer labels it by chance; the majority of five
@@ -947,7 +1057,7 @@ def run(args, task: T.Task, resolved: Resolved) -> int:
         judge, coder_provider, coder_model, coder_extra = build_judge(args)
 
     model, gen_kwargs, spec = _load_target(resolved, args, task, run_dir)
-    protocol = task.protocol(label)
+    protocol = with_architecture(task.protocol(label), model, spec)
     raw_model = model
     model, deployed_spec = _deploy_baseline_spec(model, getattr(args, "baseline_spec", ""))
 

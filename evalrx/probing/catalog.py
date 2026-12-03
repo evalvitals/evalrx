@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import logging
 import re
 import textwrap
 from dataclasses import dataclass, field
@@ -30,6 +31,8 @@ from typing import TYPE_CHECKING, Any, Iterable, Mapping
 from evalrx.core.capability import Capability
 from evalrx.core.registry import registry
 from evalrx.core.tool import Tool
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from evalrx.core.analyzer import Analyzer
@@ -426,6 +429,37 @@ class ProbeAvailability:
                 "codes": list(self.codes)}
 
 
+def pre_run_gap(name: str, model: "Model | None") -> "str | None":
+    """Why probe *name* cannot act on *model* although the model has its capabilities, or
+    ``None``: the triage's own pre-run check
+    (:func:`evalrx.eval_agent.triage.executor.model_gap`).
+
+    Capabilities say what a backend can capture; they do not say that the attention can be
+    edited, that a residual write is complete on this decoder, or that the analysis's
+    settings fit the model. An analyzer refuses those at its first case, after the judge
+    spent a decision on it. The check is asked of the analyzer with its default settings
+    when it can be built without the host's help, else of its class (no ``config_gap``).
+    """
+    if model is None or not registry.analyzers.has(name):
+        return None
+    cls = registry.analyzers.get(name)
+    if set(getattr(cls, "requires", ()) or ()) - set(getattr(model, "capabilities", ()) or ()):
+        return None   # a missing capability is the capability check's to report
+    from evalrx.eval_agent.triage.executor import model_gap
+
+    subject: Any = cls
+    if not is_stub(cls) and not any(p.required and p.injected for p in _params_of(cls)):
+        try:
+            subject = cls()
+        except Exception:  # noqa: BLE001 - not buildable from defaults: the class still answers
+            subject = cls
+    try:
+        return model_gap(subject, model)
+    except Exception as exc:  # noqa: BLE001 - a check that cannot run is no reason to hide a probe
+        logger.debug("no pre-run check for probe %r on %r: %s", name, model, exc)
+        return None
+
+
 def availability(spec: ProbeToolSpec, model: "Model | None", data: Any = None, *,
                  overrides: "Iterable[str]" = ()) -> ProbeAvailability:
     """Check *spec* against a model and, when given, the batch about to be probed.
@@ -454,11 +488,8 @@ def availability(spec: ProbeToolSpec, model: "Model | None", data: Any = None, *
     if lacking:
         where = "a local white-box model" if spec.access == "white_box" else "the model"
         fail("capability", f"needs {where} that provides: {', '.join(lacking)}")
-    elif model is not None:
-        from evalrx.core.analyzer import looped_stack_gap
-
-        gap = (looped_stack_gap(registry.analyzers.get(spec.name), model)
-               if registry.analyzers.has(spec.name) else None)
+    else:
+        gap = pre_run_gap(spec.name, model)
         if gap:
             fail("capability", gap)
 
