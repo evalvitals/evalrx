@@ -248,6 +248,8 @@ def diagnosis_entry(
                 "failure_mode": h.predicted_failure_mode,
                 "status": h.status.value if h.status else None,
                 "test_design": h.test_design,
+                "test_signal": getattr(h, "test_signal", None),
+                "expected_association": getattr(h, "expected_association", "") or None,
                 "critic": (h.metadata or {}).get("critic"),
                 "critic_reason": (h.metadata or {}).get("critic_reason"),
             }

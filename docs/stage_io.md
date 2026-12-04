@@ -376,7 +376,15 @@ all hypotheses assumed consistent).
 evidence gap / sample adequacy / control cleanliness),
 `evidence_grade` (`"intervention"` causal > `"observational"`
 correlational > `"none"`), `verdict` (NL one-liner), `evidence` (stats +
-group sizes).
+group sizes; `routed_by` and `signal` say which M2 result decided), and the
+property `contested` (supported, and the M3 critic rejected the claim: not
+counted by `best_hypotheses` or `stopping_criteria_met`).
+
+**Routing.** A hypothesis with a `test_signal` is judged on that one signal or
+strategy contrast (`routed_by="test_signal"`); `""` means M3 stated that
+nothing measured tests it (`"no_test_signal"`, inconclusive, not judged on
+anything else) and a name with no result is `"test_signal_unmet"`.
+`test_signal=None` (not stated) keeps the routing on `test_design`.
 
 A hypothesis is `SUPPORTED` only when both the statistical test and the
 protocol-consistency check hold — this is the gate `HypothesisTester.

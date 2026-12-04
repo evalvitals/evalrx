@@ -59,6 +59,10 @@ class AutoDiagnoseReport:
         final_stats_report:   M2 report from the last cycle.
         fix_proposal:         Populated by ``run_m5`` when called after ``run``.
         m4_holdout:           Held-out M4 confirmation status (see field note).
+        explore_test_results: Judge-driven run with a held-out pass only: the
+                              verdicts M4 gave on the explore split while the
+                              judge was steering. ``all_test_results`` then
+                              holds the held-out ones, which decide.
         fix_outcome:          Populated by ``run_fix`` — tiered fix attempts +
                               escalation recommendation.
         store:                Accumulated results and hypotheses.
@@ -70,13 +74,16 @@ class AutoDiagnoseReport:
     final_hypotheses: "list[Hypothesis]" = field(default_factory=list)
     verified_hypotheses: "list[HypothesisTestResult]" = field(default_factory=list)
     all_test_results: "list[HypothesisTestResult]" = field(default_factory=list)
+    explore_test_results: "list[HypothesisTestResult]" = field(default_factory=list)
     final_stats_report: "StatsAnalysisReport | None" = None
     fix_proposal: "Any | None" = None
     fix_outcome: "Any | None" = None
     store: Store = field(default_factory=InMemoryStore)
     #: How the held-out M4 pass resolved (``VLDiagnoseLoop`` only):
     #: ``"confirmed"`` — M4 ran on the held-out confirm split (the only M4
-    #: this run: in-cycle testing is skipped when a confirm split is in play);
+    #: this run: in-cycle testing is skipped when a confirm split is in play;
+    #: under ``JudgePolicy(confirm_on_holdout=True)`` the judge's in-cycle tests
+    #: on the explore split are kept in ``explore_test_results``);
     #: ``"failed"`` — the confirm-split re-probe produced nothing, so no
     #: hypothesis could be verified (flagged loudly in the log);
     #: ``None`` — no confirm split / holdout disabled.

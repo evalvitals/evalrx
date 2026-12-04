@@ -6,6 +6,45 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed — M4 judges on the one signal a hypothesis names, the critic's ruling counts, and a `--skip-fix` run ends on held-out cases
+
+A judge-driven M1..M4 run on TML-d24-varloop / CharXiv closed as resolved with three
+supported hypotheses; read against its own logs, one verdict rested on a word, the M3
+critic had rejected all three supported claims as confounded, and every test was on the
+cases the hypotheses were mined from.
+
+- **`test_signal`.** M4 routed on every identifier in a hypothesis's test text and took
+  the largest effect among the results, so a signal cited as a subgroup filter decided a
+  hypothesis about another one; a test text with no identifier was matched by single
+  words, and "Next cycle, ..." routed a self-correction hypothesis to
+  `expert_knockout.ek_next_text`, which refuted it. M3 now gives each hypothesis a
+  `test_signal`: the one measured signal or strategy contrast that decides it, or
+  `"none"`. `HypothesisTester` judges on that entry alone (`routed_by="test_signal"`),
+  records `"none"` as not testable this cycle (`"no_test_signal"`) and a name without a
+  result as unmet (`"test_signal_unmet"`); a name without a result is sent back to the
+  judge once. `Hypothesis.test_signal` is `None` when not stated (a judge that leaves the
+  field out, a stored hypothesis), and such a hypothesis is routed on its test text as
+  before, single-word matching included. The direction a verdict prints is the registered
+  `expected_association`, where it used to be re-read from the text and could contradict
+  the verdict beside it.
+- **Contested.** M4 tests whether the named signal differs between failing and passing
+  cases; whether that shows the claimed mechanism is what the M3 critic rules on, and M4
+  ignored the ruling. `HypothesisTestResult.contested` is true for a supported result
+  whose hypothesis the critic rejected. Its status and statistics are unchanged; it is
+  left out of `best_hypotheses` and `stopping_criteria_met`, so `resolved` and
+  `verified_hypotheses` no longer count it, the judge's board marks it with the critic's
+  reason, and `stop(resolved=true)` on it alone is refused. It stays a lead for M5 and the
+  fix stage.
+- **Held-out pass.** `JudgePolicy(confirm_on_holdout=True)` adds one M4 pass after the
+  judge stops (`Stages.test_on_holdout`, until now used by the fixed order only): the
+  analyzers the hypotheses' tests read are run on the confirm split with the arguments the
+  judge called them with, and every hypothesis is tested once more. Those verdicts become
+  the report's; the explore ones are kept in `AutoDiagnoseReport.explore_test_results` and
+  as `explore_status` in each result's evidence. The benchmark runner turns it on with
+  `--skip-fix`, where nothing else reads CONFIRM (`--confirm-hypotheses` /
+  `--no-confirm-hypotheses`; `summary.json` gains `m4_holdout` and `n_contested`). A run
+  that repairs is unchanged: CONFIRM stays unread until the frozen candidate.
+
 ### Fixed — M1 analyzers grade with the task's scorer on the judge route
 
 The analyzers that grade an answer themselves (`loop_contrast`, `prompt_contrast`,

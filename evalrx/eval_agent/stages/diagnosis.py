@@ -237,6 +237,9 @@ class HypothesisDraft(BaseModel):
     failure_mode: str = Field(pattern=r"^[a-z][a-z0-9_]*$",
                               description="snake_case tag naming the mechanism")
     test: str = Field("", description="the evidence that verifies the claim")
+    test_signal: str | None = Field(
+        None, description="the ONE measured signal or strategy contrast that decides the claim, "
+                          "exactly as listed in the available evidence; 'none' when none of them tests it")
     expected_association: Literal["higher_on_failures", "lower_on_failures"] | None = None
 
 
@@ -308,7 +311,41 @@ def _unmeasured_test_problems(proposal: Proposal, stats_results: list[Any]) -> s
     )
 
 
+def _test_signal_problems(proposal: Proposal, stats_results: list[Any]) -> str | None:
+    """Feedback for a ``test_signal`` that names something with no result, or ``None``.
+
+    M4 does not judge on such a name (its test is unmet), so the judge is asked
+    once to pick a measured one or to say "none". A field left out is not asked
+    about: that hypothesis is routed on its test text, as before the field.
+    """
+    from evalrx.eval_agent.stages.hypothesis_tester import (
+        measured_identifiers,
+        normalise_test_signal,
+        testable_signals,
+    )
+
+    measured = measured_identifiers(stats_results)
+    problems = [
+        f"- hypothesis {i}'s test_signal {d.test_signal!r} has no result this cycle"
+        for i, d in enumerate(proposal.hypotheses, start=1)
+        for named in [normalise_test_signal(d.test_signal)]
+        if named and named not in measured
+    ]
+    if not problems:
+        return None
+    usable = testable_signals(stats_results)
+    return (
+        "Some test_signal fields name evidence with no result this cycle. Set each "
+        "to the ONE signal whose result decides the claim, written exactly as below "
+        "(or the strategy name of a contrast), or to \"none\" when no signal with a "
+        "result tests the claim. Keep every other field as it was.\n" + "\n".join(problems)
+        + "\nSignals with a result: " + (", ".join(usable[:30]) or "none")
+    )
+
+
 def _to_hypothesis(draft: HypothesisDraft, model_name: str) -> Hypothesis:
+    from evalrx.eval_agent.stages.hypothesis_tester import normalise_test_signal
+
     return Hypothesis(
         statement=draft.hypothesis,
         target_model=model_name,
@@ -316,6 +353,7 @@ def _to_hypothesis(draft: HypothesisDraft, model_name: str) -> Hypothesis:
         plain_statement=draft.plain_statement,
         test_design=draft.test,
         expected_association=draft.expected_association or "",
+        test_signal=normalise_test_signal(draft.test_signal),
     )
 
 
@@ -630,6 +668,7 @@ class DiagnosisAgent:
             found = [text for text in (
                 _plain_language_problems(proposal),
                 _unmeasured_test_problems(proposal, stats_results) if signals else None,
+                _test_signal_problems(proposal, stats_results) if signals else None,
             ) if text]
             return "\n\n".join(found) or None
 

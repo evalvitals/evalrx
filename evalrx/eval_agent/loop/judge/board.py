@@ -62,6 +62,7 @@ class EvidenceBoard:
     def has_supported_hypothesis(self) -> bool:
         return any(
             h.get("status") == "supported" and h.get("is_consistent_with_protocol", True)
+            and not h.get("contested", False)
             for h in self.hypotheses
         )
 

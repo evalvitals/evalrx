@@ -17,6 +17,11 @@ Rules:
 - You may only call "stop" with params.resolved=true once a hypothesis has
   actually been tested and is statistically supported and protocol-consistent
   — declaring success earlier will be rejected and you'll be asked again.
+  A supported hypothesis marked contested does not count: its signal differs
+  between failing and passing cases as predicted, but the hypothesis critic
+  rejected the claim (critic_reason says why, usually a confound). Answer the
+  objection with a probe that separates the two readings, or stop with
+  params.resolved=false.
 - Do not repeat a tool past its stated call limit.
 - Do not call a tool that is marked BLOCKED until its listed precondition(s)
   are met — run the blocking step first.

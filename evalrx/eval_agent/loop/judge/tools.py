@@ -108,8 +108,9 @@ class ToolRegistry:
         if spec.name == "stop" and action.params.get("resolved") and not board.has_supported_hypothesis():
             return ToolOutcome(
                 False,
-                "cannot declare success: no statistically supported, "
-                "protocol-consistent hypothesis yet — call test_hypothesis first",
+                "cannot declare success: no statistically supported, protocol-consistent "
+                "hypothesis that the hypothesis critic did not reject — test one, gather "
+                "evidence that answers the critic's objection, or stop with resolved=false",
                 error="no_supported_hypothesis",
             )
 
@@ -451,6 +452,23 @@ def _propose_hypotheses(loop: Any, state: RunState) -> "Callable[[EvidenceBoard,
     return handler
 
 
+def _board_entry(tr: Any) -> dict[str, Any]:
+    """One M4 result as the judge reads it on the board."""
+    entry = {
+        "statement": tr.hypothesis.statement,
+        "failure_mode": tr.hypothesis.predicted_failure_mode,
+        "status": tr.status.value,
+        "is_consistent_with_protocol": tr.is_consistent_with_protocol,
+        "effect_size": tr.effect_size,
+        "confidence": tr.confidence,
+    }
+    if tr.contested:
+        # why a supported hypothesis does not let the run stop as resolved
+        entry["contested"] = True
+        entry["critic_reason"] = str((tr.hypothesis.metadata or {}).get("critic_reason") or "")[:400]
+    return entry
+
+
 def _test_hypothesis(loop: Any, state: RunState) -> "Callable[[EvidenceBoard, dict], ToolOutcome]":
     def handler(board: "EvidenceBoard", params: dict[str, Any]) -> ToolOutcome:
         if not state.pending_hypotheses:
@@ -466,20 +484,13 @@ def _test_hypothesis(loop: Any, state: RunState) -> "Callable[[EvidenceBoard, di
             tr.hypothesis.status = tr.status
         state.all_test_results.extend(test_results)
         state.pending_hypotheses = []
-        board.hypotheses = [
-            {
-                "statement": tr.hypothesis.statement,
-                "failure_mode": tr.hypothesis.predicted_failure_mode,
-                "status": tr.status.value,
-                "is_consistent_with_protocol": tr.is_consistent_with_protocol,
-                "effect_size": tr.effect_size,
-                "confidence": tr.confidence,
-            }
-            for tr in state.all_test_results
-        ]
+        board.hypotheses = [_board_entry(tr) for tr in state.all_test_results]
         n_supported = sum(1 for tr in test_results if tr.status.value == "supported")
+        n_contested = sum(1 for tr in test_results if tr.contested)
         return ToolOutcome(
-            True, f"tested {len(test_results)} hypothesis(es), {n_supported} supported",
+            True, f"tested {len(test_results)} hypothesis(es), {n_supported} supported"
+            + (f" ({n_contested} of them contested by the hypothesis critic: the signal differs as "
+               "predicted, the claim is not verified)" if n_contested else ""),
             payload=test_results,
         )
 
@@ -677,8 +688,9 @@ def build_default_registry(loop: Any, state: RunState) -> ToolRegistry:
         name="stop",
         description=(
             "End the investigation. params.resolved (bool): true only once a "
-            "hypothesis has been tested and is statistically supported and "
-            "protocol-consistent — otherwise it is rejected. params.reason (str)."
+            "hypothesis has been tested and is statistically supported, "
+            "protocol-consistent and not contested (marked contested = the hypothesis "
+            "critic rejected the claim) — otherwise it is rejected. params.reason (str)."
         ),
         params_schema={
             "type": "object",

@@ -724,6 +724,32 @@ def _is_agentic(args) -> bool:
     return getattr(args, "diagnosis_mode", "agentic") == "agentic"
 
 
+def _confirm_hypotheses(args) -> bool:
+    """Whether the judge-driven run ends with a held-out M4 pass (``--confirm-hypotheses``).
+
+    Unset, it is on exactly when the run stops after M1..M4 (``--skip-fix``) and has
+    a CONFIRM split: nothing else reads CONFIRM then, and without the pass every
+    verdict is from the cases the hypotheses were mined on. A run that repairs keeps
+    CONFIRM for the frozen candidate, so the pass cannot be asked for there (the
+    judge-driven route takes no ``--held-out`` validation set to run it on instead).
+    """
+    asked = getattr(args, "confirm_hypotheses", None)
+    has_confirm = float(getattr(args, "confirm_split", 0.0) or 0.0) > 0
+    if asked is None:
+        return _is_agentic(args) and bool(args.skip_fix) and has_confirm
+    if not asked:
+        return False
+    if not _is_agentic(args):
+        raise SystemExit("--confirm-hypotheses is the judge-driven route's held-out pass; with "
+                         "--diagnosis-mode fixed use --held-out")
+    if not args.skip_fix:
+        raise SystemExit("--confirm-hypotheses reads CONFIRM, which a repairing run reserves for the "
+                         "frozen candidate: add --skip-fix")
+    if not has_confirm:
+        raise SystemExit("--confirm-hypotheses needs CONFIRM cases: set --confirm-split above 0")
+    return True
+
+
 def _probe_agent(args, task: T.Task, resolved: Resolved, model, judge, coder_cfg, config: dict[str, Any]):
     """The M1 agent; records its worker count and selection mode in ``config``."""
     from evalrx.eval_agent import ProbeAgent, StrategyProbe
@@ -1178,11 +1204,14 @@ def run(args, task: T.Task, resolved: Resolved) -> int:
     coder_cfg = CliAgentConfig(provider=coder_provider, model=coder_model, timeout_sec=900,
                                extra_args=coder_extra)
     policy = None
+    confirm_hypotheses = _confirm_hypotheses(args)
+    ctx.config["confirm_hypotheses"] = confirm_hypotheses
     if _is_agentic(args):
         from evalrx.eval_agent.loop.judge import JudgePolicy
 
         policy = JudgePolicy(judge, max_actions=args.max_actions,
-                             registry_factory=_benchmark_agentic_registry)
+                             registry_factory=_benchmark_agentic_registry,
+                             confirm_on_holdout=confirm_hypotheses)
     loop = VLDiagnoseLoop(
         policy=policy,
         diagnosis_retries=1,
@@ -1221,12 +1250,15 @@ def run(args, task: T.Task, resolved: Resolved) -> int:
     } for c in cases]
     ctx.write_diagnose_report(report, cases, discovery=discovery_rows)
     print(f"Diagnosis: stopped_by={report.stopped_by}, cycles={report.cycles}, "
-          f"verified={len(report.verified_hypotheses)}")
+          f"verified={len(report.verified_hypotheses)}"
+          + (f", held-out M4 pass: {report.m4_holdout}" if report.m4_holdout else ""))
     summary: dict[str, Any] = {
         "model": args.model, "spec": spec.key, "dataset": task.name, "modality": task.modality,
         "backend": resolved.backend, "n_cases": len(cases), "baseline_accuracy": round(accuracy, 4),
         "cycles": report.cycles, "stopped_by": str(report.stopped_by),
         "n_verified": len(report.verified_hypotheses), "fix": None,
+        "m4_holdout": report.m4_holdout,
+        "n_contested": sum(1 for tr in report.all_test_results if getattr(tr, "contested", False)),
         "diagnosis_status": "error" if report.stopped_by == "diagnosis_error" else "completed",
     }
     fix_tier = effective_fix_tier(resolved.backend, args.fix_tier)
