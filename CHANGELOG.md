@@ -6,6 +6,26 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed — M1 analyzers grade with the task's scorer on the judge route
+
+The analyzers that grade an answer themselves (`loop_contrast`, `prompt_contrast`,
+`modality_ablation` through `score_fn`; `coverage_verification_gap`, `self_repair`,
+`cot_faithfulness`, `knowledge_reasoning_split`, `step_rollout_value` through `grader`)
+were built with constructor defaults on the judge route, and their default reading of
+`case.expected` is looser than the scorer that sets the PASS / FAIL labels: a gold that
+appears anywhere in the output counts (gold `E2`, output `E1, E2`). On the 1,000 CharXiv
+baseline outputs of TML-d24-varloop the two disagreed on 56 (52 FAIL outputs read as
+correct, 4 PASS outputs as wrong); `loop_contrast` then reported 66 of 120 cases correct
+at the run's own pass count where the labels said 60, and the judge took the difference
+for unstable labels. The triage route already passed the task's scorer to the three
+`score_fn` analyzers.
+
+`runner._m1_analyzer_overrides` now builds all eight with `tasks.score_case` (and
+`modality_ablation` with `tasks.answer_key` on a reason-first task, as the triage route
+does), on every backend and for the pinned and the judge selection alike; the re-sampling
+analyzers keep their sampling settings beside it. A test fails when a registered analyzer
+with a `score_fn` / `grader` it can be built without is missing from the two tables.
+
 ### Added — the judge-driven diagnosis sees a looped or routed model's own probes
 
 A first judge-driven run on a looped mixture-of-experts model (TML-d24-varloop, CharXiv)

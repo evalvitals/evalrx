@@ -213,17 +213,41 @@ def _usage_cost(model, before: "dict | None") -> dict:
     return {"api_usage": usage, "usd": usd(model_id, usage)}
 
 
-def _sampling_analyzer_overrides(resolved: Resolved, args) -> dict:
-    gen = _sampling_kwargs(resolved, args)
-    if gen is None:
-        return {}
-    from evalrx.analyzers.uncertainty.coverage_gap import CoverageVerificationGap
-    from evalrx.analyzers.uncertainty.self_consistency import SelfConsistencyAnalyzer
+#: M1 analyzers that grade an answer themselves, by the argument their grader goes in:
+#: ``score_fn(case, answer)`` and ``grader(prediction, case)``. Built with constructor
+#: defaults they fall back to a looser reading of ``case.expected`` than the task's
+#: scorer (a gold that appears anywhere in the output counts), so their "correct" was
+#: not the label's "correct": on 1,000 CharXiv baseline outputs the two disagreed on 56,
+#: and the judge read the difference as unstable labels (tml-d24-varloop, 2026-12-02).
+_SCORE_FN_M1 = ("loop_contrast", "prompt_contrast", "modality_ablation")
+_GRADER_M1 = ("coverage_verification_gap", "self_repair", "cot_faithfulness",
+              "knowledge_reasoning_split", "step_rollout_value")
 
-    return {
-        "self_consistency": SelfConsistencyAnalyzer(gen_kwargs=dict(gen)),
-        "coverage_verification_gap": CoverageVerificationGap(gen_kwargs=dict(gen)),
-    }
+
+def _task_grader(prediction: Any, case: Any) -> bool:
+    """:func:`~evalrx.benchmark.tasks.score_case` in the ``(prediction, case)`` order of a ``grader``."""
+    return T.score_case(case, prediction)
+
+
+def _m1_analyzer_overrides(resolved: Resolved, args, task: T.Task) -> dict:
+    """The analyzers M1 must not build with constructor defaults.
+
+    Every analyzer that grades an answer gets the task's scorer, as the triage route
+    gives it (``_run_triage``), and on a reason-first task ``modality_ablation``
+    compares the answers the outputs commit to; the re-sampling ones get the sampling
+    settings where the backend takes them per call (see ``_SAMPLED_M1``).
+    """
+    from evalrx.core.registry import registry
+
+    gen = _sampling_kwargs(resolved, args)
+    kwargs: dict[str, dict[str, Any]] = {name: {"score_fn": T.score_case} for name in _SCORE_FN_M1}
+    kwargs.update({name: {"grader": _task_grader} for name in _GRADER_M1})
+    if task.reason_first:
+        kwargs["modality_ablation"]["answer_fn"] = T.answer_key
+    if gen is not None:
+        for name in _SAMPLED_M1:
+            kwargs.setdefault(name, {})["gen_kwargs"] = dict(gen)
+    return {name: registry.analyzers.get(name)(**given) for name, given in kwargs.items()}
 
 
 def load_weights(model, resolved: Resolved, args, task: T.Task):
@@ -710,7 +734,7 @@ def _probe_agent(args, task: T.Task, resolved: Resolved, model, judge, coder_cfg
 
         if Capability.LOGPROBS in model.capabilities and "logprob_entropy" not in pinned:
             pinned.append("logprob_entropy")
-    overrides = _sampling_analyzer_overrides(resolved, args)
+    overrides = _m1_analyzer_overrides(resolved, args, task)
     agentic = _is_agentic(args)
     m1_codegen = agentic and args.allow_codegen
     config["m1_codegen"] = bool(m1_codegen)
