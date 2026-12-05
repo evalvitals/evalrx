@@ -174,6 +174,7 @@ class JudgePolicy:
         m4_holdout = None
         if self.confirm_on_holdout and not state.diagnosis_failed:
             m4_holdout = self._confirm(loop, state, confirm, timings)
+        holdout_detail = dict(getattr(state.stages, "last_holdout", None) or {}) if m4_holdout else {}
         verified = loop.hypothesis_tester.best_hypotheses(state.all_test_results)
         return AutoDiagnoseReport(
             cycles=step,
@@ -185,6 +186,7 @@ class JudgePolicy:
             explore_test_results=explore_results if m4_holdout is not None else [],
             final_stats_report=state.stats_report,
             m4_holdout=m4_holdout,
+            m4_holdout_detail=holdout_detail,
             store=loop.store,
             _run_id=loop._run_id,
         )
@@ -193,9 +195,10 @@ class JudgePolicy:
                  timings: dict[str, float]) -> "str | None":
         """The held-out M4 pass; replaces ``state.all_test_results`` when it runs.
 
-        Returns the pass's status (``"confirmed"`` / ``"failed"``), or ``None``
-        when there was nothing to run it on or with: no held-out cases, no
-        hypothesis, or no hypothesis whose test reads a measured signal.
+        Returns the pass's status (``"confirmed"`` / ``"partial"`` / ``"failed"``,
+        see :meth:`Stages.test_on_holdout`), or ``None`` when there was nothing
+        to run it on or with: no held-out cases, no hypothesis, or no hypothesis
+        whose test reads a measured signal.
         """
         target = loop.val_data if loop.val_data is not None else confirm
         if target is None or not state.all_hypotheses:

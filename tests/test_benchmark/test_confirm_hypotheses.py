@@ -48,7 +48,7 @@ def test_the_policy_and_the_log_carry_the_choice(cell):
     cell.run("--skip-fix")
     assert cell.loop.policy.confirm_on_holdout is True and cell.config()["confirm_hypotheses"] is True
     summary = cell.read("summary.json")
-    assert summary["m4_holdout"] is None and summary["n_contested"] == 0   # the stubbed loop ran no pass
+    assert summary["m4_holdout"] is None and summary["m4_holdout_not_rerun"] == {} and summary["n_contested"] == 0   # the stubbed loop ran no pass
 
 
 def test_a_repairing_run_keeps_confirm_unread(cell):

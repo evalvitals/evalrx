@@ -394,7 +394,7 @@ def diagnose_report_entry(
         }
         for tr in getattr(report, "all_test_results", [])
     ]
-    return {
+    entry = {
         "cycles": report.cycles,
         "stopped_by": getattr(report, "stopped_by", None),
         "resolved": getattr(report, "resolved", None),
@@ -405,6 +405,11 @@ def diagnose_report_entry(
         "m4_results": m4_results,
         "discovery": list(discovery or []),
     }
+    holdout = getattr(report, "m4_holdout", None)
+    if holdout:  # a run with a held-out M4 pass: its status, and what it ran
+        entry["m4_holdout"] = holdout
+        entry["m4_holdout_detail"] = dict(getattr(report, "m4_holdout_detail", None) or {})
+    return entry
 
 
 def loop_end_entry(

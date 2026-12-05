@@ -88,6 +88,7 @@ class FixedOrderPolicy:
             final_stats_report=state.stats_report,
             store=loop.store,
             m4_holdout=m4_holdout_status,
+            m4_holdout_detail=(dict(state.stages.last_holdout) if m4_holdout_status else {}),
             _run_id=loop._run_id,
         )
 

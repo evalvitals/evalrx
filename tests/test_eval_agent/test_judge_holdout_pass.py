@@ -93,7 +93,7 @@ def _result(h: Hypothesis, status: HypothesisStatus) -> HypothesisTestResult:
 
 
 def _run(tmp_path, monkeypatch, *, confirm_on_holdout, held_out_status=HypothesisStatus.INCONCLUSIVE,
-         hypotheses=None, val_data=None):
+         hypotheses=None, val_data=None, not_rerun=None):
     """One judge-driven run whose only tool files a supported hypothesis; the held-out pass is recorded."""
     hypotheses = [_hyp("coverage_verification_gap.n_unique")] if hypotheses is None else hypotheses
     seen: dict = {}
@@ -115,7 +115,8 @@ def _run(tmp_path, monkeypatch, *, confirm_on_holdout, held_out_status=Hypothesi
     def held_out(self, hyps, target, names, timings):
         seen.update(names=list(names), target_ids=[c.id for c in target], n=len(hyps),
                     budget=self.probe_agent.time_budget_sec)
-        return [_result(h, held_out_status) for h in hyps], "confirmed"
+        self.last_holdout = {"analyzers": list(names), "not_rerun": dict(not_rerun or {}), "family": None}
+        return [_result(h, held_out_status) for h in hyps], ("partial" if not_rerun else "confirmed")
 
     monkeypatch.setattr(Stages, "test_on_holdout", held_out)
     judge = _Judge([json.dumps({"tool": "test_hypothesis", "params": {}, "rationale": "r"}),
@@ -132,6 +133,7 @@ def _run(tmp_path, monkeypatch, *, confirm_on_holdout, held_out_status=Hypothesi
 def test_the_held_out_verdicts_are_the_runs_and_the_explore_ones_are_kept(tmp_path, monkeypatch):
     loop, report, seen = _run(tmp_path, monkeypatch, confirm_on_holdout=True)
     assert report.m4_holdout == "confirmed" and seen["names"] == ["coverage_verification_gap"]
+    assert report.m4_holdout_detail == {"analyzers": ["coverage_verification_gap"], "not_rerun": {}, "family": None}
     assert seen["target_ids"] and not set(seen["target_ids"]) & set(seen["explore_ids"])
     assert len(seen["target_ids"]) + len(seen["explore_ids"]) == 8
     (final,), (explored,) = report.all_test_results, report.explore_test_results
@@ -171,3 +173,11 @@ def test_an_external_validation_set_takes_the_pass_and_leaves_confirm_unread(tmp
                      for i in range(4)])
     _, report, seen = _run(tmp_path, monkeypatch, confirm_on_holdout=True, val_data=val)
     assert seen["target_ids"] == ["v0", "v1", "v2", "v3"] and report.m4_holdout == "confirmed"
+
+
+def test_a_pass_that_missed_an_analyzer_is_reported_partial_with_the_reason(tmp_path, monkeypatch):
+    missing = {"coverage_verification_gap": "not run: the 1800s M1 time budget was spent"}
+    _loop, report, _seen = _run(tmp_path, monkeypatch, confirm_on_holdout=True, not_rerun=missing)
+    assert report.m4_holdout == "partial" and report.m4_holdout_detail["not_rerun"] == missing
+    off = _run(tmp_path / "off", monkeypatch, confirm_on_holdout=False)[1]
+    assert off.m4_holdout is None and off.m4_holdout_detail == {}

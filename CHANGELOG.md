@@ -6,6 +6,32 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed — The held-out M4 pass corrects over the signals the hypotheses name, and reports `partial` when an analyzer gave no result
+
+Two things the judge-driven runs on TML-d24-varloop showed about the held-out pass
+(`Stages.test_on_holdout`, both the fixed order and `JudgePolicy(confirm_on_holdout=True)`).
+
+- **Correction family.** M2 corrects over every result it computes, so on the held-out
+  split the family was every signal of the re-run analyzers: on babyvision_choice, 21
+  results for 8 hypotheses that named 6 of them. The hypotheses are fixed before that
+  split is touched and each names what decides it, so the pass now corrects over the
+  results their tests read (`correct_over_designated`,
+  `HypothesisTester.designated_results`). `corrected_rejections` of the held-out M2 report
+  describes that family (`family: "designated"`, `n_tested`, `n_results`) and keeps the
+  all-results correction under `all_results`; a result outside the family keeps its
+  all-results verdict. On the split the hypotheses are mined from, the correction is over
+  every result as before. A hypothesis without `test_signal` is routed on its test text, and
+  the results that routing reaches are its share of the family.
+- **`partial`.** On charxiv_rq the pass ran out of time before `expert_knockout`; four
+  hypotheses had no value for their signal on the held-out cases and the run reported
+  `m4_holdout: "confirmed"`. The status is now `"partial"` when a pinned analyzer gave no
+  result there (out of time, failed, or filtered). `AutoDiagnoseReport.m4_holdout_detail`
+  holds the analyzers pinned, the ones without a result with the reason (`not_rerun`) and
+  the size of the family; `summary.json` gains `m4_holdout_not_rerun`, the diagnose report
+  in `run.json` gains `m4_holdout` and `m4_holdout_detail`, and the verdict of a hypothesis
+  left without its signal says so (`evidence["not_rerun"]`): unmeasured on the held-out
+  cases, not unreplicated.
+
 ### Changed — M4 judges on the one signal a hypothesis names, the critic's ruling counts, and a `--skip-fix` run ends on held-out cases
 
 A judge-driven M1..M4 run on TML-d24-varloop / CharXiv closed as resolved with three

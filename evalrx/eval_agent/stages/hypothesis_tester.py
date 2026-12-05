@@ -286,6 +286,30 @@ class HypothesisTester:
             reverse=True,
         )
 
+    def designated_results(
+        self,
+        hypotheses: "list[Hypothesis]",
+        stats_results: "list[StatsToolResult]",
+    ) -> "list[StatsToolResult]":
+        """The M2 results the tests of *hypotheses* read, each once, in first-use order.
+
+        These are the comparisons the hypotheses registered, which makes them the
+        family a held-out pass corrects over (``correct_over_designated``). A
+        hypothesis that names no measured signal contributes nothing.
+        """
+        from evalrx.analysis.stats_tools import _is_outcome_regrade
+
+        usable = [r for r in stats_results if not _is_outcome_regrade(_tool_signal(r))]
+        chosen: "list[StatsToolResult]" = []
+        seen: set[int] = set()
+        for hypothesis in hypotheses:
+            relevant, _global, _routed_by = self._select_results(hypothesis, usable)
+            for result in relevant:
+                if id(result) not in seen:
+                    seen.add(id(result))
+                    chosen.append(result)
+        return chosen
+
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------

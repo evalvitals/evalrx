@@ -1249,15 +1249,18 @@ def run(args, task: T.Task, resolved: Resolved) -> int:
         "observed": str(c.observed), "label": c.label.value,
     } for c in cases]
     ctx.write_diagnose_report(report, cases, discovery=discovery_rows)
+    not_rerun = dict((getattr(report, "m4_holdout_detail", None) or {}).get("not_rerun") or {})
     print(f"Diagnosis: stopped_by={report.stopped_by}, cycles={report.cycles}, "
           f"verified={len(report.verified_hypotheses)}"
-          + (f", held-out M4 pass: {report.m4_holdout}" if report.m4_holdout else ""))
+          + (f", held-out M4 pass: {report.m4_holdout}" if report.m4_holdout else "")
+          + (f" (no result from: {', '.join(not_rerun)})" if not_rerun else ""))
     summary: dict[str, Any] = {
         "model": args.model, "spec": spec.key, "dataset": task.name, "modality": task.modality,
         "backend": resolved.backend, "n_cases": len(cases), "baseline_accuracy": round(accuracy, 4),
         "cycles": report.cycles, "stopped_by": str(report.stopped_by),
         "n_verified": len(report.verified_hypotheses), "fix": None,
         "m4_holdout": report.m4_holdout,
+        "m4_holdout_not_rerun": not_rerun,
         "n_contested": sum(1 for tr in report.all_test_results if getattr(tr, "contested", False)),
         "diagnosis_status": "error" if report.stopped_by == "diagnosis_error" else "completed",
     }

@@ -386,6 +386,15 @@ nothing measured tests it (`"no_test_signal"`, inconclusive, not judged on
 anything else) and a name with no result is `"test_signal_unmet"`.
 `test_signal=None` (not stated) keeps the routing on `test_design`.
 
+**Held-out pass.** `Stages.test_on_holdout` re-runs the pinned analyzers on the
+held-out split and tests every hypothesis there. The multiplicity correction
+covers the results the hypotheses' tests read (`corrected_rejections` with
+`family: "designated"`; the all-results correction is kept under
+`all_results`). Its status is `"confirmed"`, `"partial"` (a pinned analyzer
+gave no result on that split; `AutoDiagnoseReport.m4_holdout_detail["not_rerun"]`
+names it with the reason, and the verdicts left without their signal carry
+`evidence["not_rerun"]`) or `"failed"` (no analyzer gave a result).
+
 A hypothesis is `SUPPORTED` only when both the statistical test and the
 protocol-consistency check hold — this is the gate `HypothesisTester.
 stopping_criteria_met(results)` checks before the loop stops.

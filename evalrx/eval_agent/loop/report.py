@@ -59,6 +59,10 @@ class AutoDiagnoseReport:
         final_stats_report:   M2 report from the last cycle.
         fix_proposal:         Populated by ``run_m5`` when called after ``run``.
         m4_holdout:           Held-out M4 confirmation status (see field note).
+        m4_holdout_detail:    What the held-out pass ran: ``analyzers`` pinned,
+                              ``not_rerun`` (analyzer -> reason, non-empty when
+                              the status is ``"partial"``) and ``family`` (how
+                              many results the correction covered, of how many).
         explore_test_results: Judge-driven run with a held-out pass only: the
                               verdicts M4 gave on the explore split while the
                               judge was steering. ``all_test_results`` then
@@ -80,13 +84,18 @@ class AutoDiagnoseReport:
     fix_outcome: "Any | None" = None
     store: Store = field(default_factory=InMemoryStore)
     #: How the held-out M4 pass resolved (``VLDiagnoseLoop`` only):
-    #: ``"confirmed"`` — M4 ran on the held-out confirm split (the only M4
+    #: ``"confirmed"`` — M4 ran on the held-out confirm split, every pinned
+    #: analyzer re-run (the only M4
     #: this run: in-cycle testing is skipped when a confirm split is in play;
     #: under ``JudgePolicy(confirm_on_holdout=True)`` the judge's in-cycle tests
     #: on the explore split are kept in ``explore_test_results``);
+    #: ``"partial"`` — it ran, and at least one pinned analyzer gave no result
+    #: there (``m4_holdout_detail["not_rerun"]``): the hypotheses resting on it
+    #: are unmeasured on the held-out cases, not unreplicated;
     #: ``"failed"`` — the confirm-split re-probe produced nothing, so no
     #: hypothesis could be verified (flagged loudly in the log);
     #: ``None`` — no confirm split / holdout disabled.
     m4_holdout: "str | None" = None
+    m4_holdout_detail: "dict[str, Any]" = field(default_factory=dict)
     # Internal — the run id the loop ran under
     _run_id: str = field(default="", repr=False)
