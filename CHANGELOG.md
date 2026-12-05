@@ -6,6 +6,28 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed — Target-model calls are written to `M1/log.json` on a timer, not one write per call
+
+`RunLogger.log_model_call` rewrote the whole `M1/log.json` for every call. An analyzer
+makes thousands of calls and the document grows with each, so a probe took longer the
+later it ran: on TML-d24-varloop / CharXiv a 256-case `pass_lens` took 1594 s as the
+first probe of a run and 4851 s in the held-out pass of the same run, with about the
+same time in the model (973 s and 1116 s). By then the document was 120 MB and one
+write of it took about 2 s. The held-out pass ran out of its time budget on this in
+both full runs, before it reached its second analyzer.
+
+A model call is now written at most every 30 s (`MODEL_CALL_FLUSH_SEC`;
+`RunLogger(model_call_flush_sec=...)`, `0` restores one write per call), and further
+apart when a write itself takes more than 3 s, so that about a tenth of the time at
+most goes into writing. The calls are in memory at once and reach the disk with the
+next write of the document: the timer, any other M1 event (the probe entry that closes
+an analyzers' run), `close()`, or interpreter exit for a run that ends on an exception.
+Every other event is written when it is logged, as before. Replaying the 8728 model
+calls of that run through the logger gives 231 writes of the document, 152 s in all.
+What changes for a reader:
+a process that is killed loses the model calls of its last interval, and a viewer that
+follows a running probe sees its calls up to that much later.
+
 ### Changed — The held-out M4 pass corrects over the signals the hypotheses name, and reports `partial` when an analyzer gave no result
 
 Two things the judge-driven runs on TML-d24-varloop showed about the held-out pass

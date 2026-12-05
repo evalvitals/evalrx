@@ -15,14 +15,17 @@ is built in :mod:`run_log_entries`, what lands on disk beside the JSON is in
 
 from __future__ import annotations
 
+import atexit
 import getpass
 import json
 import os
 import re
 import tempfile
 import threading
+import time
 import uuid
 import warnings
+import weakref
 from collections.abc import Sized
 from datetime import datetime, timezone
 from pathlib import Path
@@ -128,6 +131,31 @@ class _EventLine:
         return f"{where} {event}{tail}"
 
 
+
+def _write_unwritten_at_exit(logger_ref: "weakref.ref[RunLogger]") -> "Any":
+    """An ``atexit`` hook that writes the model calls *logger_ref* still holds in memory."""
+
+    def write() -> None:
+        logger = logger_ref()
+        if logger is None or not logger._m1_unwritten:
+            return
+        try:
+            with logger._lock:
+                logger._flush_stage("M1")
+        except Exception:  # noqa: BLE001 - the interpreter is exiting; nothing to report to
+            pass
+
+    return write
+
+
+#: A model call is written to ``M1/log.json`` at most this often (seconds). An
+#: analyzer makes thousands of them, and each write is the whole document.
+MODEL_CALL_FLUSH_SEC = 30.0
+#: ... and a write that itself takes long is spaced out further, so that at most
+#: about a tenth of an analyzer's time goes into writing the log.
+_MODEL_CALL_FLUSH_COST_FACTOR = 10.0
+
+
 class RunLogger:
     """A tidy, from-scratch M1..M5 logger. See the module docstring + design doc.
 
@@ -170,6 +198,7 @@ class RunLogger:
         trace_id: "str | None" = None,
         observability_mode: "str | None" = None,
         context: "Any | None" = None,
+        model_call_flush_sec: "float | None" = None,
     ) -> None:
         if run_dir is None:
             run_dir = Path("runs_v2") / datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -193,7 +222,8 @@ class RunLogger:
 
         # One in-memory doc per stage + one run-level doc. Every log_* method
         # appends to the relevant bucket(s), then atomically rewrites exactly
-        # the doc(s) it touched — see atomic_write_json.
+        # the doc(s) it touched — see atomic_write_json. Model calls are the
+        # exception: they are written on a timer (_flush_model_calls).
         self._lock = threading.RLock()
         self._event_seq = 0
         self._validate_events = bool(os.environ.get("EVALRX_VALIDATE_LOG"))
@@ -219,6 +249,18 @@ class RunLogger:
         # M1's doc AND buffered here so log_probe can replay them into
         # Langfuse nested under the right probe span once it exists.
         self._pending_model_calls: "dict[int, list[dict[str, Any]]]" = {}
+        # Model calls are the one event written on a timer rather than each
+        # time (see _flush_model_calls); 0 writes every call.
+        self._model_call_flush_sec = float(
+            MODEL_CALL_FLUSH_SEC if model_call_flush_sec is None else model_call_flush_sec
+        )
+        self._m1_flushed_at: "float | None" = None
+        self._m1_flush_cost = 0.0
+        self._m1_unwritten = False
+        # A run that ends on an exception never reaches close(); its last calls
+        # are written as the interpreter exits.
+        self._at_exit = _write_unwritten_at_exit(weakref.ref(self))
+        atexit.register(self._at_exit)
 
         from evalrx.observability.tracer import DiagnosticTracer
         # The SQLite delivery queue is runtime state, not part of the tidy run
@@ -251,7 +293,36 @@ class RunLogger:
         atomic_write_json(self.run_json_path, self._run_doc)
 
     def _flush_stage(self, stage: str) -> None:
+        started = time.monotonic()
         atomic_write_json(self._stage_dir(stage) / "log.json", self._stage_docs[stage])
+        if stage == "M1":
+            self._m1_flushed_at = time.monotonic()
+            self._m1_flush_cost = self._m1_flushed_at - started
+            self._m1_unwritten = False
+
+    def _flush_model_calls(self) -> None:
+        """Write ``M1/log.json`` for a model call, unless it was written just now.
+
+        Every other event rewrites its document when it is logged. A model
+        call does not: one analyzer makes thousands, the document grows with
+        each, and rewriting it per call made a 256-case ``pass_lens`` take
+        three times as long late in a run as early in it. The calls are in
+        memory at once and reach the disk with the next write of the document:
+        this timer, any other M1 event (the probe entry that closes the
+        analyzers' run), ``close``, or interpreter exit. A killed process loses
+        at most the calls of the last interval.
+        """
+        wait = max(self._model_call_flush_sec, _MODEL_CALL_FLUSH_COST_FACTOR * self._m1_flush_cost)
+        due = (
+            self._model_call_flush_sec <= 0
+            or self._closed
+            or self._m1_flushed_at is None
+            or time.monotonic() - self._m1_flushed_at >= wait
+        )
+        if due:
+            self._flush_stage("M1")
+        else:
+            self._m1_unwritten = True
 
     def _bucket(self, stage: str, key: str) -> list:
         return self._stage_docs[stage].setdefault(key, [])
@@ -608,7 +679,7 @@ class RunLogger:
             record["seq"] = self._model_call_seq
             self._stamp_event("model_calls", record, "M1")
             self._bucket("M1", "model_calls").append(record)
-            self._flush_stage("M1")
+            self._flush_model_calls()
             self._pending_model_calls.setdefault(cycle, []).append(record)
         if self.verbose:
             print(_EventLine.line("M1", "model_call", record))
@@ -1028,6 +1099,7 @@ class RunLogger:
             self._flush_run()
             for stage in _STAGES:
                 self._flush_stage(stage)
+        atexit.unregister(self._at_exit)
         self.tracer.end_trace({
             "spans": len(self.tracer.spans),
             "generations": len(self.tracer.generations),
