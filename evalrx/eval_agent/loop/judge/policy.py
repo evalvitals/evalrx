@@ -203,20 +203,22 @@ class JudgePolicy:
         target = loop.val_data if loop.val_data is not None else confirm
         if target is None or not state.all_hypotheses:
             return None
-        names = designated_analyzers(loop.hypothesis_tester, state.all_hypotheses,
-                                     state.stats_report, state.probe_results)
+        groups = holdout_groups(loop.hypothesis_tester, state.all_hypotheses, state.stats_report,
+                                state.probe_results, state.hypothesis_params, state.probe_params)
+        names = list(dict.fromkeys(name for _members, settings in groups for name in settings))
         if not names:
             logger.info("JudgePolicy: no hypothesis names measured evidence; nothing to confirm on held-out cases")
             return None
         explore_status = {id(tr.hypothesis): tr.status.value for tr in state.all_test_results}
         agent = state.stages.probe_agent
         budget = getattr(agent, "time_budget_sec", 0.0)
-        # one probe call runs them all, where the judge spread them over several:
-        # each analyzer gets what one of those calls was allowed
+        # one probe call runs a group's analyzers, where the judge spread them over
+        # several: each analyzer gets what one of those calls was allowed
         if budget:
-            agent.time_budget_sec = budget * len(names)
+            agent.time_budget_sec = budget * max(len(settings) for _members, settings in groups)
         try:
-            results, status = state.stages.test_on_holdout(state.all_hypotheses, target, names, timings)
+            results, status = state.stages.test_on_holdout(
+                state.all_hypotheses, target, names, timings, groups=groups)
         finally:
             if budget:
                 agent.time_budget_sec = budget
@@ -225,6 +227,37 @@ class JudgePolicy:
                 tr.evidence["explore_status"] = explore_status.get(id(tr.hypothesis))
         state.all_test_results = list(results)
         return status
+
+
+def holdout_groups(
+    tester: Any, hypotheses: "list[Any]", stats_report: Any, probe_results: "dict[str, Any]",
+    params_of: "dict[int, dict[str, dict[str, Any]]]", latest: "dict[str, dict[str, Any]]",
+) -> "list[tuple[list[Any], dict[str, dict[str, Any]]]]":
+    """*hypotheses* grouped by the arguments their analyzers were called with.
+
+    Each group is ``(hypotheses, {analyzer: arguments})``: the analyzers those
+    hypotheses' tests read (:func:`designated_analyzers`), with the arguments
+    in force when each hypothesis was tested (*params_of*, by ``id()``; *latest*
+    for one never recorded). A hypothesis joins the first group that does not
+    call one of its analyzers with other arguments, so a run in which no
+    analyzer was called twice differently has one group. A hypothesis that
+    names no measured signal goes where it fits first; it needs no run.
+    """
+    groups: list[tuple[list[Any], dict[str, dict[str, Any]]]] = []
+    for hypothesis in hypotheses:
+        used = params_of.get(id(hypothesis))
+        if used is None:
+            used = latest
+        wanted = {name: dict(used.get(name) or {})
+                  for name in designated_analyzers(tester, [hypothesis], stats_report, probe_results)}
+        for members, settings in groups:
+            if all(settings.get(name, params) == params for name, params in wanted.items()):
+                members.append(hypothesis)
+                settings.update(wanted)
+                break
+        else:
+            groups.append(([hypothesis], wanted))
+    return groups
 
 
 def designated_analyzers(tester: Any, hypotheses: "list[Any]", stats_report: Any,

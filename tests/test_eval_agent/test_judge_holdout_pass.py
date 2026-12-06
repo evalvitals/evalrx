@@ -112,9 +112,9 @@ def _run(tmp_path, monkeypatch, *, confirm_on_holdout, held_out_status=Hypothesi
                                 handler=lambda board, params: ToolOutcome(True, "stop")))
         return tools
 
-    def held_out(self, hyps, target, names, timings):
+    def held_out(self, hyps, target, names, timings, *, groups=None):
         seen.update(names=list(names), target_ids=[c.id for c in target], n=len(hyps),
-                    budget=self.probe_agent.time_budget_sec)
+                    budget=self.probe_agent.time_budget_sec, groups=groups)
         self.last_holdout = {"analyzers": list(names), "not_rerun": dict(not_rerun or {}), "family": None}
         return [_result(h, held_out_status) for h in hyps], ("partial" if not_rerun else "confirmed")
 
@@ -159,6 +159,8 @@ def test_several_analyzers_each_get_one_calls_budget(tmp_path, monkeypatch):
     loop, _, seen = _run(tmp_path, monkeypatch, confirm_on_holdout=True, hypotheses=hypotheses)
     once = loop.stages().probe_agent.time_budget_sec
     assert seen["names"] == ["coverage_verification_gap", "pass_lens", "loop_contrast"] and seen["n"] == 3
+    ((members, settings),) = seen["groups"]              # no analyzer was called twice: one group
+    assert members == hypotheses and settings == {"coverage_verification_gap": {}, "pass_lens": {}, "loop_contrast": {}}
     assert once > 0 and seen["budget"] == 3 * once
 
 

@@ -266,6 +266,7 @@ def _run_probe(loop: Any, state: RunState) -> "Callable[[EvidenceBoard, dict], T
             if not probe_results:
                 return ToolOutcome(False, "M1 produced no probe results", error="empty")
             state.probe_results = probe_results
+            state.probe_params = {}              # M1's own selection runs with the defaults
             state.artifact_pngs = artifact_pngs
             board.probe_findings = _summarize_probe(probe_results)
             summary = f"ran {len(probe_results)} analyzer(s): {sorted(probe_results)}"
@@ -306,6 +307,8 @@ def _run_probe(loop: Any, state: RunState) -> "Callable[[EvidenceBoard, dict], T
         # Named calls ADD evidence: the judge is assembling a picture one probe
         # at a time, so an earlier probe's findings must survive a later call.
         state.probe_results = {**state.probe_results, **probe_results}
+        state.probe_params.update(
+            {n: dict(call_params.get(n) or {}) for n in names if n in probe_results})
         state.artifact_pngs = list(state.artifact_pngs) + list(artifact_pngs)
         board.probe_findings = _summarize_probe(state.probe_results)
         state.cycle += 1
@@ -326,6 +329,7 @@ def _run_stats(loop: Any, state: RunState) -> "Callable[[EvidenceBoard, dict], T
             state.timings, confirmatory=confirmatory,
         )
         state.stats_report = stats_report
+        state.stats_params = {n: dict(p) for n, p in state.probe_params.items()}
         board.stats_findings = _summarize_stats(stats_report)
         board.stats_confirmatory = confirmatory and not getattr(
             stats_report, "descriptive_only", False
@@ -438,6 +442,8 @@ def _propose_hypotheses(loop: Any, state: RunState) -> "Callable[[EvidenceBoard,
             loop.store.add_hypothesis(h)
         state.all_hypotheses.extend(diag.hypotheses)
         state.pending_hypotheses = list(diag.hypotheses)
+        for h in diag.hypotheses:                # the measurements these were stated about
+            state.hypothesis_params[id(h)] = state.stats_params
         board.hypotheses = [
             {
                 "statement": h.statement,
@@ -482,6 +488,7 @@ def _test_hypothesis(loop: Any, state: RunState) -> "Callable[[EvidenceBoard, di
         )
         for tr in test_results:
             tr.hypothesis.status = tr.status
+            state.hypothesis_params[id(tr.hypothesis)] = state.stats_params
         state.all_test_results.extend(test_results)
         state.pending_hypotheses = []
         board.hypotheses = [_board_entry(tr) for tr in state.all_test_results]

@@ -6,6 +6,34 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed — The held-out M4 pass runs an analyzer once for each set of arguments a hypothesis read
+
+In a judge-driven run on TML-d24-varloop / CharXiv the judge called `pass_lens` with
+`target="prediction"`, tested a hypothesis on it, then called it with `target="gold"`
+and tested two more. The held-out pass re-ran `pass_lens` once, with the arguments of
+the last call. The first hypothesis's signal happened not to depend on the target; had
+it, the hypothesis would have been tested on a measurement it was not stated about,
+under the same signal name.
+
+The judge's tools now record the arguments each analyzer was called with and, per
+hypothesis, the arguments behind the M2 report it was tested on
+(`RunState.probe_params` / `stats_params` / `hypothesis_params`). `holdout_groups`
+puts hypotheses that need an analyzer under different arguments into different groups,
+and `Stages.test_on_holdout(..., groups=...)` runs each distinct (analyzer, arguments)
+pair once, runs M2 once per group and tests each group's hypotheses on their own
+report. An analyzer the groups share is not repeated. The multiplicity correction is
+still one family, the results the hypotheses' tests read, over all groups
+(`correct_over_designated_groups`). Each held-out result carries
+`evidence["analyzer_params"]`, and `m4_holdout_detail["runs"]` lists the runs. A run
+in which no analyzer was called twice differently has one group and one pass, as
+before; its analyzers now get the recorded arguments explicitly, where the pass used
+to replay those of each analyzer's last call. A run that did not answer leaves only
+its own hypotheses unmeasured (`partial`, with the arguments in the reason).
+
+One M2 report per group goes to the run log (`M2/log.json`, cycle -1); the contract
+payload `c-1.m2.json` holds the first group's, `c-1.m4.json` every hypothesis's result.
+The fixed order and `run_confirm` pass no groups and are unchanged.
+
 ### Changed — Target-model calls are written to `M1/log.json` on a timer, not one write per call
 
 `RunLogger.log_model_call` rewrote the whole `M1/log.json` for every call. An analyzer

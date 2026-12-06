@@ -395,6 +395,15 @@ gave no result on that split; `AutoDiagnoseReport.m4_holdout_detail["not_rerun"]
 names it with the reason, and the verdicts left without their signal carry
 `evidence["not_rerun"]`) or `"failed"` (no analyzer gave a result).
 
+A caller that knows which arguments each analyzer was called with passes
+`groups=[(hypotheses, {analyzer: arguments})]` (the judge route does:
+`holdout_groups`, from the arguments recorded when each hypothesis was tested).
+Each distinct (analyzer, arguments) pair is run once, M2 runs once per group and
+each group's hypotheses are tested on their own report; the correction is one
+family over all groups. `c-1.m4.json` holds every hypothesis's result with
+`evidence["analyzer_params"]`; `c-1.m2.json` holds the first group's M2 report,
+and the run log (`M2/log.json`, cycle -1) every group's.
+
 A hypothesis is `SUPPORTED` only when both the statistical test and the
 protocol-consistency check hold — this is the gate `HypothesisTester.
 stopping_criteria_met(results)` checks before the loop stops.
