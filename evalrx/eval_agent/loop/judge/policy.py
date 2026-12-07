@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+from evalrx.eval_agent.hypothesis import hypothesis_id
 from evalrx.eval_agent.loop.judge.actions import decide
 from evalrx.eval_agent.loop.judge.board import BudgetState, EvidenceBoard
 from evalrx.eval_agent.loop.judge.tools import ToolRegistry, build_default_registry
@@ -229,20 +230,17 @@ class JudgePolicy:
                 tr.evidence["explore_status"] = explore_status.get(id(tr.hypothesis))
         # a hypothesis tested on a measured signal before, with no result for that
         # signal here: the pass is not complete, whichever step lost the signal
-        from evalrx.eval_agent.hypothesis import hypothesis_id
-
-        unmeasured = {
-            hypothesis_id(tr.hypothesis): str(getattr(tr.hypothesis, "test_signal", "") or "")
-            for tr in results
-            if _routed_by(tr) == "test_signal_unmet" and id(tr.hypothesis) in measured}
-        if unmeasured and isinstance(getattr(state.stages, "last_holdout", None), dict):
-            state.stages.last_holdout["unmeasured"] = unmeasured
-            if status == "confirmed":
+        detail = getattr(state.stages, "last_holdout", None)
+        if status != "failed" and isinstance(detail, dict):
+            unmeasured = detail.setdefault("unmeasured", {})
+            for tr in results:
+                if _routed_by(tr) == "test_signal_unmet" and id(tr.hypothesis) in measured:
+                    unmeasured.setdefault(
+                        hypothesis_id(tr.hypothesis),
+                        f"{getattr(tr.hypothesis, 'test_signal', '') or 'its signal'} has no result "
+                        "on the held-out cases")
+            if unmeasured:
                 status = "partial"
-            logger.warning(
-                "JudgePolicy: %d hypothesis(es) measured on the explore split have no result for "
-                "their signal on the held-out cases: %s", len(unmeasured),
-                "; ".join(f"{h}: {s}" for h, s in unmeasured.items()))
         state.all_test_results = list(results)
         return status
 

@@ -501,11 +501,14 @@ def _arch_state(model, spec) -> dict[str, Any]:
     model identity: ``{"loop_passes": n}`` on a looped spec (read off the live config, so the
     checkpoint's own count is recorded as well as a ``--loop-passes`` one; ``None`` where the
     backend cannot tell), ``{}`` on every other spec, so earlier identities hold."""
-    if spec.loop is None:
-        return {}
+    return {} if spec.loop is None else {"loop_passes": _loop_passes(model)}
+
+
+def _loop_passes(model) -> "int | None":
+    """The pass count the loaded model runs its looped block with; ``None`` where the backend cannot tell."""
     model = getattr(model, "inner_model", model)   # a deployed pipeline (--baseline-spec) wraps the model
     read = getattr(model, "loop_passes", None)
-    return {"loop_passes": read() if callable(read) else None}
+    return read() if callable(read) else None
 
 
 def _arch_facts(model, spec) -> dict[str, Any]:
@@ -530,8 +533,7 @@ def _arch_facts(model, spec) -> dict[str, Any]:
             stack = None
     facts: dict[str, Any] = {}
     if looped:
-        read = getattr(model, "loop_passes", None)
-        loop: dict[str, Any] = {"passes": read() if callable(read) else None, "choices": list(spec.loop.choices)}
+        loop: dict[str, Any] = {"passes": _loop_passes(model), "choices": list(spec.loop.choices)}
         if stack is not None and stack.plan.looped:
             plan = stack.plan
             loop.update(first_layer=plan.loop_start, last_layer=plan.loop_end - 1, n_layers=plan.n_layers,
@@ -540,17 +542,10 @@ def _arch_facts(model, spec) -> dict[str, Any]:
     if routed:
         routing: dict[str, Any] = {}
         if stack is not None:
-            from evalrx.analyzers._internals.routing import DEFAULT_ROUTER_PATH
+            from evalrx.analyzers._internals.routing import DEFAULT_ROUTER_PATH, module_at
 
             path = getattr(getattr(spec, "module_paths", None), "router", None) or DEFAULT_ROUTER_PATH
-            routers = []
-            for layer in stack.layers:
-                module = layer
-                for part in path.split("."):
-                    module = getattr(module, part, None)
-                    if module is None:
-                        break
-                routers.append(module)
+            routers = [module_at(layer, path) for layer in stack.layers]
             found = [r for r in routers if r is not None]
             if found:
                 routing = {"router_layers": len(found), "n_layers": len(routers)}
@@ -1249,20 +1244,17 @@ def run(args, task: T.Task, resolved: Resolved) -> int:
         "observed": str(c.observed), "label": c.label.value,
     } for c in cases]
     ctx.write_diagnose_report(report, cases, discovery=discovery_rows)
-    not_rerun = dict((getattr(report, "m4_holdout_detail", None) or {}).get("not_rerun") or {})
     unmeasured = dict((getattr(report, "m4_holdout_detail", None) or {}).get("unmeasured") or {})
     print(f"Diagnosis: stopped_by={report.stopped_by}, cycles={report.cycles}, "
           f"verified={len(report.verified_hypotheses)}"
           + (f", held-out M4 pass: {report.m4_holdout}" if report.m4_holdout else "")
-          + (f" (no result from: {', '.join(not_rerun)})" if not_rerun else "")
-          + (f" ({len(unmeasured)} hypothesis(es) without their signal there)" if unmeasured else ""))
+          + (f" ({len(unmeasured)} hypothesis(es) not measured there)" if unmeasured else ""))
     summary: dict[str, Any] = {
         "model": args.model, "spec": spec.key, "dataset": task.name, "modality": task.modality,
         "backend": resolved.backend, "n_cases": len(cases), "baseline_accuracy": round(accuracy, 4),
         "cycles": report.cycles, "stopped_by": str(report.stopped_by),
         "n_verified": len(report.verified_hypotheses), "fix": None,
         "m4_holdout": report.m4_holdout,
-        "m4_holdout_not_rerun": not_rerun,
         "m4_holdout_unmeasured": unmeasured,
         "n_contested": sum(1 for tr in report.all_test_results if getattr(tr, "contested", False)),
         "diagnosis_status": "error" if report.stopped_by == "diagnosis_error" else "completed",

@@ -10,50 +10,25 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from evalrx.analysis.stats_agent import StatsAnalysisReport
-from evalrx.analysis.stats_tools import StatsToolResult
-from evalrx.core.case import CaseBatch, FailureCase, Inputs, Label
+from evalrx.core.case import Label
 from evalrx.core.result import Result
-from evalrx.eval_agent import (
-    ExperimentProtocol,
-    Hypothesis,
-    HypothesisStatus,
-    HypothesisTester,
-    ProbeAgent,
-    VLDiagnoseLoop,
-)
+from evalrx.eval_agent import HypothesisStatus, HypothesisTester, ProbeAgent
+from evalrx.eval_agent.hypothesis import hypothesis_id
 from evalrx.eval_agent.loop.judge import tools as judge_tools
 from evalrx.eval_agent.loop.judge.board import EvidenceBoard
 from evalrx.eval_agent.loop.judge.policy import holdout_groups
 from evalrx.eval_agent.loop.state import RunState
 from evalrx.eval_agent.stages.hypothesis_tester import HypothesisTestResult
 from tests.conftest import FakeModel
+from tests.test_eval_agent.holdout_support import batch, hyp, report, signal, stages_of
 
 _PRED, _GOLD = {"target": "prediction"}, {"target": "gold"}
-
-
-def _hyp(signal: "str | None", expected: str = "lower_on_failures") -> Hypothesis:
-    return Hypothesis(statement=f"A claim about {signal}.", target_model="m", predicted_failure_mode="m",
-                      test_design="d", test_signal=signal, expected_association=expected)
-
-
-def _batch(n: int = 24) -> CaseBatch:
-    return CaseBatch([FailureCase(id=f"c{i}", inputs=Inputs(prompt=f"q{i}"),
-                                  label=Label.FAIL if i < n // 2 else Label.PASS) for i in range(n)])
 
 
 # ── which hypotheses go together ────────────────────────────────────────────────────────
 
 
-def _signal(name: str) -> StatsToolResult:
-    return StatsToolResult(tool="signal_label_assoc", ok=True, effect=0.4, ci=(0.3, 0.5), reject=True,
-                           config={"signal": name}, summary=f"signal '{name}' vs FAIL")
-
-
-_STATS = StatsAnalysisReport(model_name="m", findings=[], severity="none", narrative="", raw_results={},
-                             conclusion="c", stats_results=[_signal("pass_lens.pl_prob_p1"),
-                                                            _signal("pass_lens.pl_top1_flip_rate"),
-                                                            _signal("mm_shap.text_share")])
+_STATS = report(signal("pass_lens.pl_prob_p1"), signal("pass_lens.pl_top1_flip_rate"), signal("mm_shap.text_share"))
 _PROBES = {"pass_lens": SimpleNamespace(findings={}), "mm_shap": SimpleNamespace(findings={})}
 
 
@@ -63,8 +38,8 @@ def _groups(hypotheses, params_of, latest=None):
 
 
 def test_hypotheses_that_read_one_analyzer_under_two_sets_of_arguments_are_two_groups():
-    flips, unstated, prob, share = (_hyp("pass_lens.pl_top1_flip_rate"), _hyp(""), _hyp("pass_lens.pl_prob_p1"),
-                                    _hyp("mm_shap.text_share"))
+    flips, unstated, prob, share = (hyp("pass_lens.pl_top1_flip_rate"), hyp(""), hyp("pass_lens.pl_prob_p1"),
+                                    hyp("mm_shap.text_share"))
     first, second = {"pass_lens": _PRED}, {"pass_lens": _GOLD, "mm_shap": {}}
     groups = _groups([flips, unstated, prob, share],
                      [(flips, first), (unstated, first), (prob, second), (share, second)])
@@ -75,14 +50,14 @@ def test_hypotheses_that_read_one_analyzer_under_two_sets_of_arguments_are_two_g
 
 
 def test_one_way_of_calling_each_analyzer_is_one_group_and_only_the_named_analyzers_are_in_it():
-    a, b = _hyp("pass_lens.pl_prob_p1"), _hyp("pass_lens.pl_top1_flip_rate")
+    a, b = hyp("pass_lens.pl_prob_p1"), hyp("pass_lens.pl_top1_flip_rate")
     both = {"pass_lens": _GOLD, "mm_shap": {"n_coalitions": 16}}
     ((members, settings),) = _groups([a, b], [(a, both), (b, both)])
     assert members == [a, b] and settings == {"pass_lens": _GOLD}
 
 
 def test_a_hypothesis_with_no_record_takes_the_latest_arguments():
-    h = _hyp("pass_lens.pl_prob_p1")
+    h = hyp("pass_lens.pl_prob_p1")
     assert _groups([h], [], latest={"pass_lens": _GOLD}) == [([h], {"pass_lens": _GOLD})]
     assert _groups([h], []) == [([h], {"pass_lens": {}})]
 
@@ -97,7 +72,7 @@ def test_each_hypothesis_keeps_the_arguments_its_evidence_was_measured_with(monk
     monkeypatch.setattr(probing, "spec_for", lambda name: name)
     monkeypatch.setattr(probing, "availability",
                         lambda spec, model, data, overrides=None: SimpleNamespace(available=True, missing=[]))
-    queue = [[_hyp("pass_lens.pl_top1_flip_rate")], [_hyp("pass_lens.pl_prob_p1")]]
+    queue = [[hyp("pass_lens.pl_top1_flip_rate")], [hyp("pass_lens.pl_prob_p1")]]
 
     class _Stages:
         def probe(self, cycle, data, hypotheses, timings, analyzers=None, analyzer_params=None):
@@ -114,7 +89,7 @@ def test_each_hypothesis_keeps_the_arguments_its_evidence_was_measured_with(monk
                                          effect_size=0.4, is_consistent_with_protocol=True, confidence=0.8,
                                          verdict="v", evidence={}) for h in hypotheses]
 
-    state = RunState(original_data=_batch(), data=_batch(), stages=_Stages())
+    state = RunState(original_data=batch(), data=batch(), stages=_Stages())
     loop = SimpleNamespace(model=FakeModel(), probe_agent=None, store=SimpleNamespace(add_hypothesis=lambda h: None))
     board = EvidenceBoard()
 
@@ -166,24 +141,18 @@ class _Probe(ProbeAgent):
         return results
 
 
-def _stages(probe):
-    loop = VLDiagnoseLoop(model=FakeModel(), protocol=ExperimentProtocol(description="held-out pass"),
-                          probe_agent=probe, hypothesis_tester=HypothesisTester())
-    return loop.stages()
-
-
 def _two_groups():
-    own = _hyp("pass_lens.pl_prob_p1", "higher_on_failures")
-    share = _hyp("mm_shap.text_share", "higher_on_failures")
-    gold = _hyp("pass_lens.pl_prob_p1", "lower_on_failures")
+    own = hyp("pass_lens.pl_prob_p1", "higher_on_failures")
+    share = hyp("mm_shap.text_share", "higher_on_failures")
+    gold = hyp("pass_lens.pl_prob_p1", "lower_on_failures")
     return [own, share, gold], [([own, share], {"pass_lens": _PRED, "mm_shap": {}}), ([gold], {"pass_lens": _GOLD})]
 
 
 def test_an_analyzer_called_two_ways_is_run_twice_and_each_hypothesis_reads_its_own_run():
     probe = _Probe()
-    stages = _stages(probe)
+    stages = stages_of(probe)
     hypotheses, groups = _two_groups()
-    results, status = stages.test_on_holdout(hypotheses, _batch(), [], {}, groups=groups)
+    results, status = stages.test_on_holdout(hypotheses, batch(), [], {}, groups=groups)
     assert status == "confirmed"
     # the second call runs only what the first did not: mm_shap is not repeated
     assert probe.calls == [(["pass_lens", "mm_shap"], {"pass_lens": _PRED}, True),
@@ -197,7 +166,7 @@ def test_an_analyzer_called_two_ways_is_run_twice_and_each_hypothesis_reads_its_
     assert share.evidence["analyzer_params"] == {"mm_shap": {}}
     assert all(r.evidence["split"] == "confirm_holdout" for r in results)
     detail = stages.last_holdout
-    assert detail["analyzers"] == ["pass_lens", "mm_shap"] and detail["not_rerun"] == {}
+    assert detail["analyzers"] == ["pass_lens", "mm_shap"] and detail["unmeasured"] == {}
     assert detail["runs"] == [{"analyzer": "pass_lens", "params": _PRED}, {"analyzer": "mm_shap", "params": {}},
                               {"analyzer": "pass_lens", "params": _GOLD}]
     assert detail["family"]["n_tested"] == 3                         # one correction over both groups
@@ -207,37 +176,38 @@ def test_an_analyzer_called_two_ways_is_run_twice_and_each_hypothesis_reads_its_
 def test_run_once_with_the_last_arguments_the_first_hypothesis_fails_on_the_wrong_measurement():
     """What the pass did before: every hypothesis in one group, under the arguments of the last call."""
     hypotheses, _groups_ = _two_groups()
-    stages = _stages(_Probe())
+    stages = stages_of(_Probe())
     own, _share, gold = stages.test_on_holdout(
-        hypotheses, _batch(), [], {}, groups=[(hypotheses, {"pass_lens": _GOLD, "mm_shap": {}})])[0]
+        hypotheses, batch(), [], {}, groups=[(hypotheses, {"pass_lens": _GOLD, "mm_shap": {}})])[0]
     assert gold.status == HypothesisStatus.SUPPORTED and own.status == HypothesisStatus.REFUTED
 
 
 def test_a_missing_run_leaves_only_its_own_hypotheses_unmeasured():
-    stages = _stages(_Probe(missing={("pass_lens", "gold")}))
+    stages = stages_of(_Probe(missing={("pass_lens", "gold")}))
     hypotheses, groups = _two_groups()
-    (own, share, gold), status = stages.test_on_holdout(hypotheses, _batch(), [], {}, groups=groups)
+    (own, share, gold), status = stages.test_on_holdout(hypotheses, batch(), [], {}, groups=groups)
     assert status == "partial"
-    assert stages.last_holdout["not_rerun"] == {
-        "pass_lens": 'with {"target": "gold"}: not run: the 1800s M1 time budget was spent'}
-    assert own.status == share.status == HypothesisStatus.SUPPORTED and "not_rerun" not in own.evidence
+    assert stages.last_holdout["unmeasured"] == {hypothesis_id(gold.hypothesis): (
+        'pass_lens gave no result (with {"target": "gold"}: not run: the 1800s M1 time budget was spent)')}
+    assert own.status == share.status == HypothesisStatus.SUPPORTED
     assert gold.status == HypothesisStatus.INCONCLUSIVE and gold.evidence["routed_by"] == "test_signal_unmet"
     assert "pass_lens gave no result" in gold.verdict and "not unreplicated" in gold.verdict
     assert stages.last_holdout["family"]["n_tested"] == 2
 
 
 def test_no_run_answering_is_a_failed_pass():
-    stages = _stages(_Probe(missing={("pass_lens", "gold")}))
-    gold = _hyp("pass_lens.pl_prob_p1")
-    assert stages.test_on_holdout([gold], _batch(), [], {}, groups=[([gold], {"pass_lens": _GOLD})]) == ([], "failed")
-    assert stages.last_holdout["not_rerun"] == {"pass_lens": "not run: the 1800s M1 time budget was spent"}
+    stages = stages_of(_Probe(missing={("pass_lens", "gold")}))
+    gold = hyp("pass_lens.pl_prob_p1")
+    assert stages.test_on_holdout([gold], batch(), [], {}, groups=[([gold], {"pass_lens": _GOLD})]) == ([], "failed")
+    assert stages.last_holdout["unmeasured"] == {hypothesis_id(gold): (
+        "no analyzer gave a result on the held-out cases (pass_lens: not run: the 1800s M1 time budget was spent)")}
 
 
 def test_one_group_is_the_pass_as_it_was_with_the_arguments_made_explicit():
     probe = _Probe()
-    stages = _stages(probe)
-    gold = _hyp("pass_lens.pl_prob_p1")
-    (result,), status = stages.test_on_holdout([gold], _batch(), [], {}, groups=[([gold], {"pass_lens": _GOLD})])
+    stages = stages_of(probe)
+    gold = hyp("pass_lens.pl_prob_p1")
+    (result,), status = stages.test_on_holdout([gold], batch(), [], {}, groups=[([gold], {"pass_lens": _GOLD})])
     assert status == "confirmed" and result.status == HypothesisStatus.SUPPORTED
     assert probe.calls == [(["pass_lens"], {"pass_lens": _GOLD}, True)]
     family = stages.last_holdout["family"]

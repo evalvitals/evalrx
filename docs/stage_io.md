@@ -390,10 +390,11 @@ anything else) and a name with no result is `"test_signal_unmet"`.
 held-out split and tests every hypothesis there. The multiplicity correction
 covers the results the hypotheses' tests read (`corrected_rejections` with
 `family: "designated"`; the all-results correction is kept under
-`all_results`). Its status is `"confirmed"`, `"partial"` (a pinned analyzer
-gave no result on that split; `AutoDiagnoseReport.m4_holdout_detail["not_rerun"]`
-names it with the reason, and the verdicts left without their signal carry
-`evidence["not_rerun"]`) or `"failed"` (no analyzer gave a result).
+`all_results`). Its status is `"confirmed"`, `"partial"` (a hypothesis is
+unmeasured on that split: `AutoDiagnoseReport.m4_holdout_detail["unmeasured"]`
+maps its id to the reason, and its verdict says the same) or `"failed"` (no
+analyzer gave a result). An analyzer that gave no result and that no
+hypothesis's test reads leaves the status `"confirmed"`.
 
 A caller that knows which arguments each analyzer was called with passes
 `groups=[(hypotheses, {analyzer: arguments})]` (the judge route does:
@@ -407,13 +408,14 @@ is the same pass with one group, its analyzers run as the probe agent last ran
 them.
 
 M2 tests its highest-ranked signals up to a cap, so a report over more analyzers
-can leave out a signal an earlier one tested. The held-out M2 therefore tests
-every signal of its analyzers (the correction family stays the named results),
-and on the judge route the analyzers to re-run are read from the report each
-hypothesis was tested on (`RunState.tested_on`). If a hypothesis tested on a
-measured signal before still has no result for it on the held-out split, the
-judge route reports `"partial"` and `m4_holdout_detail["unmeasured"]` maps its
-id to the signal.
+can leave out a signal an earlier one tested. The held-out M2 is therefore given
+the signals the hypotheses name as required
+(`StatsAnalysisAgent.analyze(required_signals=...)`: tested whatever their rank,
+and kept whatever tools the judge selects), and on the judge route the analyzers
+to re-run are read from the report each hypothesis was tested on
+(`RunState.tested_on`). If a hypothesis tested on a measured signal before still
+has no result for it on the held-out split, the judge route lists it under
+`unmeasured` too.
 
 A hypothesis is `SUPPORTED` only when both the statistical test and the
 protocol-consistency check hold — this is the gate `HypothesisTester.

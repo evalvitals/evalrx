@@ -168,7 +168,7 @@ def test_a_full_cell_runs_discovery_diagnosis_m5_and_the_fix_then_closes_the_log
     assert cell.read("summary.json") == {
         "model": "gemini-3.6-flash", "spec": baseline["spec"], "dataset": "bbh_causal_judgement",
         "modality": "llm", "backend": "gemini", "n_cases": 8, "baseline_accuracy": 0.5, "cycles": 1,
-        "stopped_by": "agent_stop", "n_verified": 0, "m4_holdout": None, "m4_holdout_not_rerun": {}, "m4_holdout_unmeasured": {}, "n_contested": 0,
+        "stopped_by": "agent_stop", "n_verified": 0, "m4_holdout": None, "m4_holdout_unmeasured": {}, "n_contested": 0,
         "fix": {"recommendation": "{'recommend_tier': 'L3a'}",
                 "attempted": [{"tier": "L1", "name": "think_first", "fixed": True, "repairs": 2,
                                "breaks": 1, "effect": 0.125}]},

@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
-from evalrx.analysis.stats_agent import StatsAnalysisReport
 from evalrx.analysis.stats_tools import StatsToolResult
 from evalrx.core.capability import Capability
 from evalrx.core.case import CaseBatch, FailureCase, Inputs, Label
@@ -27,20 +26,14 @@ from evalrx.eval_agent.runlog.context import RunContext
 from evalrx.eval_agent.stages.hypothesis_tester import HypothesisTestResult
 from evalrx.eval_agent.stages.protocol import ExperimentProtocol
 from tests.conftest import FakeModel
+from tests.test_eval_agent.holdout_support import hyp, report, signal
 
 
-def _signal(name: str, effect: float = 0.4) -> StatsToolResult:
-    return StatsToolResult(tool="signal_label_assoc", ok=True, effect=effect, ci=(effect - 0.1, effect + 0.1),
-                           reject=True, config={"signal": name}, summary=f"signal '{name}' vs FAIL")
-
-
-def _stats() -> StatsAnalysisReport:
+def _stats():
     contrast = StatsToolResult(tool="mcnemar_evalue", ok=True, effect=-0.2, ci=(-0.3, -0.1), reject=True,
                                config={"strategies": ["baseline", "p1"]}, summary="p1 vs baseline (paired)")
-    return StatsAnalysisReport(model_name="m", findings=[], severity="none", narrative="", raw_results={},
-                               conclusion="c", stats_results=[
-                                   _signal("coverage_verification_gap.n_unique"), _signal("pass_lens.pl_margin_p3", -0.3),
-                                   _signal("mm_shap.text_share"), contrast])
+    return report(signal("coverage_verification_gap.n_unique"), signal("pass_lens.pl_margin_p3", -0.3),
+                  signal("mm_shap.text_share"), contrast)
 
 
 def _probes() -> dict:
@@ -51,24 +44,19 @@ def _probes() -> dict:
             "modality_ablation": SimpleNamespace(findings={"by_strategy": {"baseline": {}, "without_image": {}}})}
 
 
-def _hyp(signal: "str | None", design: str = "d", mode: str = "m") -> Hypothesis:
-    return Hypothesis(statement=f"A claim that rests on {signal or design}.", target_model="m",
-                      predicted_failure_mode=mode, test_design=design, test_signal=signal)
-
-
 def test_only_the_analyzers_the_tests_read_are_named_for_the_held_out_pass():
     names = designated_analyzers(HypothesisTester(), [
-        _hyp("coverage_verification_gap.n_unique"),
-        _hyp("p1"),                                    # a contrast: traced to the analyzer that ran it
-        _hyp(""),                                      # stated as not testable: asks for nothing
-        _hyp("pass_patching.pp_restore"),              # named, never measured: nothing to re-run
-        _hyp("coverage_verification_gap.n_unique"),    # once
+        hyp("coverage_verification_gap.n_unique"),
+        hyp("p1"),                                    # a contrast: traced to the analyzer that ran it
+        hyp(""),                                      # stated as not testable: asks for nothing
+        hyp("pass_patching.pp_restore"),              # named, never measured: nothing to re-run
+        hyp("coverage_verification_gap.n_unique"),    # once
     ], _stats(), _probes())
     assert names == ["coverage_verification_gap", "loop_contrast"]     # not modality_ablation: "baseline" names none
 
 
 def test_a_hypothesis_from_before_the_field_is_traced_through_its_design():
-    names = designated_analyzers(HypothesisTester(), [_hyp(None, "pass_lens.pl_margin_p3 LOWER on failing cases")],
+    names = designated_analyzers(HypothesisTester(), [hyp(None, design="pass_lens.pl_margin_p3 LOWER on failing cases")],
                                  _stats(), _probes())
     assert names == ["pass_lens"]
 
@@ -94,9 +82,9 @@ def _result(h: Hypothesis, status: HypothesisStatus, routed: str = "") -> Hypoth
 
 
 def _run(tmp_path, monkeypatch, *, confirm_on_holdout, held_out_status=HypothesisStatus.INCONCLUSIVE,
-         hypotheses=None, val_data=None, not_rerun=None, routed=("", "")):
+         hypotheses=None, val_data=None, unmeasured=None, routed=("", "")):
     """One judge-driven run whose only tool files a supported hypothesis; the held-out pass is recorded."""
-    hypotheses = [_hyp("coverage_verification_gap.n_unique")] if hypotheses is None else hypotheses
+    hypotheses = [hyp("coverage_verification_gap.n_unique")] if hypotheses is None else hypotheses
     seen: dict = {}
 
     def registry(loop, state):
@@ -116,8 +104,8 @@ def _run(tmp_path, monkeypatch, *, confirm_on_holdout, held_out_status=Hypothesi
     def held_out(self, hyps, target, names, timings, *, groups=None):
         seen.update(names=list(names), target_ids=[c.id for c in target], n=len(hyps),
                     budget=self.probe_agent.time_budget_sec, groups=groups)
-        self.last_holdout = {"analyzers": list(names), "not_rerun": dict(not_rerun or {}), "family": None}
-        return [_result(h, held_out_status, routed[1]) for h in hyps], ("partial" if not_rerun else "confirmed")
+        self.last_holdout = {"analyzers": list(names), "unmeasured": dict(unmeasured or {}), "family": None}
+        return [_result(h, held_out_status, routed[1]) for h in hyps], ("partial" if unmeasured else "confirmed")
 
     monkeypatch.setattr(Stages, "test_on_holdout", held_out)
     judge = _Judge([json.dumps({"tool": "test_hypothesis", "params": {}, "rationale": "r"}),
@@ -134,7 +122,7 @@ def _run(tmp_path, monkeypatch, *, confirm_on_holdout, held_out_status=Hypothesi
 def test_the_held_out_verdicts_are_the_runs_and_the_explore_ones_are_kept(tmp_path, monkeypatch):
     loop, report, seen = _run(tmp_path, monkeypatch, confirm_on_holdout=True)
     assert report.m4_holdout == "confirmed" and seen["names"] == ["coverage_verification_gap"]
-    assert report.m4_holdout_detail == {"analyzers": ["coverage_verification_gap"], "not_rerun": {}, "family": None}
+    assert report.m4_holdout_detail == {"analyzers": ["coverage_verification_gap"], "unmeasured": {}, "family": None}
     assert seen["target_ids"] and not set(seen["target_ids"]) & set(seen["explore_ids"])
     assert len(seen["target_ids"]) + len(seen["explore_ids"]) == 8
     (final,), (explored,) = report.all_test_results, report.explore_test_results
@@ -156,7 +144,7 @@ def test_without_the_pass_the_report_is_the_explore_one(tmp_path, monkeypatch):
 
 
 def test_several_analyzers_each_get_one_calls_budget(tmp_path, monkeypatch):
-    hypotheses = [_hyp("coverage_verification_gap.n_unique"), _hyp("pass_lens.pl_margin_p3"), _hyp("p1")]
+    hypotheses = [hyp("coverage_verification_gap.n_unique"), hyp("pass_lens.pl_margin_p3"), hyp("p1")]
     loop, _, seen = _run(tmp_path, monkeypatch, confirm_on_holdout=True, hypotheses=hypotheses)
     once = loop.stages().probe_agent.time_budget_sec
     assert seen["names"] == ["coverage_verification_gap", "pass_lens", "loop_contrast"] and seen["n"] == 3
@@ -166,7 +154,7 @@ def test_several_analyzers_each_get_one_calls_budget(tmp_path, monkeypatch):
 
 
 def test_no_measured_evidence_means_no_pass_and_the_explore_verdicts_stand(tmp_path, monkeypatch):
-    _, report, seen = _run(tmp_path, monkeypatch, confirm_on_holdout=True, hypotheses=[_hyp("")])
+    _, report, seen = _run(tmp_path, monkeypatch, confirm_on_holdout=True, hypotheses=[hyp("")])
     assert "names" not in seen and report.m4_holdout is None
     assert len(report.all_test_results) == 1 and report.explore_test_results == []
 
@@ -179,9 +167,9 @@ def test_an_external_validation_set_takes_the_pass_and_leaves_confirm_unread(tmp
 
 
 def test_a_pass_that_missed_an_analyzer_is_reported_partial_with_the_reason(tmp_path, monkeypatch):
-    missing = {"coverage_verification_gap": "not run: the 1800s M1 time budget was spent"}
-    _loop, report, _seen = _run(tmp_path, monkeypatch, confirm_on_holdout=True, not_rerun=missing)
-    assert report.m4_holdout == "partial" and report.m4_holdout_detail["not_rerun"] == missing
+    missing = {"h-1": "coverage_verification_gap gave no result (not run: the 1800s M1 time budget was spent)"}
+    _loop, report, _seen = _run(tmp_path, monkeypatch, confirm_on_holdout=True, unmeasured=missing)
+    assert report.m4_holdout == "partial" and report.m4_holdout_detail["unmeasured"] == missing
     off = _run(tmp_path / "off", monkeypatch, confirm_on_holdout=False)[1]
     assert off.m4_holdout is None and off.m4_holdout_detail == {}
 
@@ -191,16 +179,16 @@ def test_a_measured_hypothesis_with_no_held_out_result_makes_the_pass_partial(tm
     no held-out result for it, and the pass was reported complete with nothing missing."""
     from evalrx.eval_agent.hypothesis import hypothesis_id
 
-    h = _hyp("coverage_verification_gap.n_unique")
+    h = hyp("coverage_verification_gap.n_unique")
     _loop, report, _seen = _run(tmp_path, monkeypatch, confirm_on_holdout=True, hypotheses=[h],
                                 routed=("test_signal", "test_signal_unmet"))
-    assert report.m4_holdout == "partial" and report.m4_holdout_detail["not_rerun"] == {}
-    assert report.m4_holdout_detail["unmeasured"] == {hypothesis_id(h): "coverage_verification_gap.n_unique"}
+    assert report.m4_holdout == "partial" and report.m4_holdout_detail["unmeasured"] == {
+        hypothesis_id(h): "coverage_verification_gap.n_unique has no result on the held-out cases"}
     # never measured on the explore half either: the held-out pass lost nothing
     never = _run(tmp_path / "never", monkeypatch, confirm_on_holdout=True, hypotheses=[h],
                  routed=("test_signal_unmet", "test_signal_unmet"))[1]
-    assert never.m4_holdout == "confirmed" and "unmeasured" not in never.m4_holdout_detail
+    assert never.m4_holdout == "confirmed" and never.m4_holdout_detail["unmeasured"] == {}
     both = _run(tmp_path / "both", monkeypatch, confirm_on_holdout=True, hypotheses=[h],
                 routed=("test_signal", "test_signal"))[1]
-    assert both.m4_holdout == "confirmed" and "unmeasured" not in both.m4_holdout_detail
+    assert both.m4_holdout == "confirmed" and both.m4_holdout_detail["unmeasured"] == {}
 

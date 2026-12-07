@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from evalrx.eval_agent.hypothesis import hypothesis_id
 from evalrx.eval_agent.loop.metadata import (
     _log_generated_tools,
     _make_intervention_result_from_test,
@@ -65,8 +66,9 @@ class Stages:
     signal_recipes: list[Any] = field(default_factory=list)
     bridge_analyzer_name: str = "explored"
     #: detail of the last :meth:`test_on_holdout` call: ``analyzers`` pinned,
-    #: ``not_rerun`` (analyzer -> reason), ``family`` (size of the correction family)
-    #: and, when the caller gave the arguments, the ``runs`` made
+    #: ``unmeasured`` (hypothesis id -> why its signal has no result there),
+    #: ``family`` (size of the correction family) and, when the caller gave the
+    #: arguments, the ``runs`` made
     last_holdout: dict[str, Any] = field(default_factory=dict)
 
     def _emit(self, name: str, build: "Any") -> None:
@@ -481,18 +483,15 @@ class Stages:
         test read (``"confirm_holdout"`` for the held-out pass) BEFORE the
         result is logged, so the marker reaches the run log too."""
         _t0 = time.monotonic()
-        test_results = self._run_tests(hypotheses, stats_report, data, split_label, None)
+        test_results = self._run_tests(hypotheses, stats_report, data, split_label)
         _dt = time.monotonic() - _t0
         timings["m4"] = timings.get("m4", 0.0) + _dt
         self._record_tests(cycle, test_results, data, _dt, log=log, split_label=split_label)
         return test_results
 
     def _run_tests(self, hypotheses: "list[Any]", stats_report: "Any", data: "Any",
-                   split_label: "str | None", not_rerun: "dict[str, str] | None") -> "list[Any]":
-        """Test *hypotheses* against one M2 report and mark each result; nothing is logged.
-
-        ``not_rerun`` (analyzer -> reason, the held-out pass) marks a result whose
-        designated signal has no value because its analyzer gave none there."""
+                   split_label: "str | None") -> "list[Any]":
+        """Test *hypotheses* against one M2 report and mark each result; nothing is logged."""
         test_results = self.hypothesis_tester.test(
             hypotheses,
             stats_report,
@@ -503,8 +502,6 @@ class Stages:
             tr.hypothesis.status = tr.status
             if split_label and isinstance(getattr(tr, "evidence", None), dict):
                 tr.evidence["split"] = split_label
-            if not_rerun:
-                _mark_not_rerun(tr, not_rerun)
         return test_results
 
     def _record_tests(self, cycle: int, test_results: "list[Any]", data: "Any", _dt: float, *,
@@ -569,20 +566,21 @@ class Stages:
 
         M2 tests its highest-ranked signals up to a cap, and the ranking is
         made on the cases at hand, so a signal a hypothesis named can fall below
-        it. Here every signal of a group's analyzers is tested. Multiplicity is
-        corrected over the results the hypotheses' tests read, in all groups
-        together, not over every signal the re-run analyzers emit: the
-        hypotheses were fixed before this split was touched
+        it. The signals the hypotheses name (``test_signal``) are passed to M2
+        as required. Multiplicity is corrected over the results the hypotheses'
+        tests read, in all groups together, not over every signal the re-run
+        analyzers emit: the hypotheses were fixed before this split was touched
         (:func:`correct_over_designated`).
 
-        Returns ``(test_results, status)`` with status ``"confirmed"`` (the
-        pass ran on every pinned analyzer), ``"partial"`` (it ran, and at least
-        one run gave no result on this split — out of time, failed, or filtered
-        — so the hypotheses resting on it are unmeasured here, not
-        unreplicated) or ``"failed"`` (the confirm re-probe produced nothing —
-        no hypothesis can be verified this run). :attr:`last_holdout` holds the
-        detail: the analyzers pinned, the ones not re-run with the reason, the
-        size of the correction family and, with ``groups``, the ``runs`` made.
+        Returns ``(test_results, status)`` with status ``"confirmed"`` (every
+        hypothesis that names a signal was measured), ``"partial"`` (the pass
+        ran, and for at least one hypothesis the analyzer of its signal gave no
+        result on this split — out of time, failed, or filtered — so it is
+        unmeasured here, not unreplicated) or ``"failed"`` (the confirm
+        re-probe produced nothing — no hypothesis can be verified this run).
+        :attr:`last_holdout` holds the detail: the analyzers pinned, per
+        hypothesis id why it is ``unmeasured``, the size of the correction
+        family and, with ``groups``, the ``runs`` made.
         """
         exact = bool(groups)
         if not groups:
@@ -595,7 +593,8 @@ class Stages:
             for name, params in settings.items():
                 runs.setdefault(_run_key(name, params), (name, params))
         pinned = list(dict.fromkeys(name for name, _params in runs.values()))
-        self.last_holdout = {"analyzers": pinned, "not_rerun": {}, "family": None}
+        unmeasured: dict[str, str] = {}
+        self.last_holdout = {"analyzers": pinned, "unmeasured": unmeasured, "family": None}
         if exact:
             self.last_holdout["runs"] = [{"analyzer": n, "params": p} for n, p in runs.values()]
         logger.info(
@@ -648,46 +647,44 @@ class Stages:
 
         several = {name for name, _params in runs.values()
                    if sum(1 for other, _p in runs.values() if other == name) > 1}
-        not_rerun: dict[str, str] = {}
-        for key, why in missing.items():
-            name, params = runs[key]
-            if name in several:
-                why = f"with {json.dumps(params, sort_keys=True, default=str)}: {why}"
-            not_rerun[name] = f"{not_rerun[name]}; {why}" if name in not_rerun else why
-        self.last_holdout["not_rerun"] = not_rerun
+        why_missing = {            # an analyzer run more than one way says which run is missing
+            key: (f"with {json.dumps(runs[key][1], sort_keys=True, default=str)}: {why}"
+                  if runs[key][0] in several else why)
+            for key, why in missing.items()}
         if not done:
             logger.warning(
                 "M4 (held-out): the confirm-split re-probe produced no results "
                 "— no hypothesis can be verified this run."
             )
+            for members, settings in plan:
+                gone = "; ".join(f"{n}: {why_missing[_run_key(n, p)]}" for n, p in settings.items())
+                unmeasured.update({
+                    hypothesis_id(h): "no analyzer gave a result on the held-out cases" + (f" ({gone})" if gone else "")
+                    for h in members if getattr(h, "test_signal", None) != ""})
             return [], "failed"
-        if not_rerun:
+        if missing:
             logger.warning(
                 "M4 (held-out): %d of %d run(s) gave no result on the confirm split (%s) — "
                 "the hypotheses resting on them are unmeasured here.",
-                len(missing), len(runs), "; ".join(f"{n}: {why}" for n, why in not_rerun.items()),
+                len(missing), len(runs),
+                "; ".join(f"{runs[key][0]}: {why}" for key, why in why_missing.items()),
             )
 
         # (hypotheses, M2 report, analyzers without a result, arguments, M2 seconds or None)
         parts: list[tuple[list[Any], Any, dict[str, str], dict[str, dict[str, Any]], "float | None"]] = []
         for (members, settings), probe_results in zip(plan, measured):
-            unmet = {n: missing[_run_key(n, p)] for n, p in settings.items()
+            unmet = {n: why_missing[_run_key(n, p)] for n, p in settings.items()
                      if _run_key(n, p) in missing}
             if not probe_results:                   # every run of this group is missing
                 parts.append((members, _report_without_results(repr(self.model)), unmet, settings, None))
                 continue
             _t1 = time.monotonic()
-            cap = getattr(self.stats_agent, "_max_signal_tools", None)
-            if cap is not None:
-                self.stats_agent._max_signal_tools = max(int(cap), _n_signals(probe_results, confirm))
-            try:
-                report = self.stats_agent.analyze(
-                    probe_results, model_name=repr(self.model), protocol=self.protocol,
-                    data=confirm, extra_figures=[], confirmatory=True,
-                )
-            finally:
-                if cap is not None:
-                    self.stats_agent._max_signal_tools = cap
+            named = [str(h.test_signal) for h in members if getattr(h, "test_signal", None)]
+            report = self.stats_agent.analyze(
+                probe_results, model_name=repr(self.model), protocol=self.protocol,
+                data=confirm, extra_figures=[], confirmatory=True,
+                **({"required_signals": named} if named else {}),
+            )
             _dt = time.monotonic() - _t1
             timings["m2"] = timings.get("m2", 0.0) + _dt
             if len(plan) > 1 and isinstance(getattr(report, "evidence_chain", None), list):
@@ -711,7 +708,10 @@ class Stages:
         _t2 = time.monotonic()
         tested: dict[int, Any] = {}
         for members, report, unmet, settings, _dt_m2 in parts:
-            for tr in self._run_tests(members, report, confirm, "confirm_holdout", unmet):
+            for tr in self._run_tests(members, report, confirm, "confirm_holdout"):
+                why = _unmeasured(tr, unmet)
+                if why:
+                    unmeasured[hypothesis_id(tr.hypothesis)] = why
                 if exact:
                     _note_analyzer_params(tr, settings)
                 tested[id(tr.hypothesis)] = tr
@@ -719,18 +719,7 @@ class Stages:
         _dt4 = time.monotonic() - _t2
         timings["m4"] = timings.get("m4", 0.0) + _dt4
         self._record_tests(-1, results_m4, confirm, _dt4, split_label="confirm_holdout")
-        return results_m4, ("partial" if not_rerun else "confirmed")
-
-def _n_signals(probe_results: "dict[str, Any]", data: Any) -> int:
-    """How many per-case signals M2 would see in *probe_results* (0 when that cannot be told)."""
-    try:
-        from evalrx.analysis.stats_tools import build_stats_input
-
-        return len(build_stats_input(probe_results, data).per_case)
-    except Exception as exc:  # the count only widens a cap; never sink the pass on it
-        logger.debug("held-out pass: could not count the signals to test: %s", exc)
-        return 0
-
+        return results_m4, ("partial" if unmeasured else "confirmed")
 
 def _run_key(name: str, params: "dict[str, Any] | None") -> str:
     """One analyzer call as a key: the same name and arguments are the same run."""
@@ -816,22 +805,24 @@ def correct_over_designated(
     return reports[0][0].corrected_rejections
 
 
-def _mark_not_rerun(test_result: "Any", not_rerun: "dict[str, str]") -> None:
-    """Say on a held-out verdict that its designated signal's analyzer gave no result here."""
+def _unmeasured(test_result: "Any", unmet: "dict[str, str]") -> "str | None":
+    """Why a held-out verdict has no value for its signal, when its analyzer gave no result.
+
+    *unmet* is analyzer -> reason. The verdict is rewritten to say so; ``None``
+    (and nothing changed) for a result that was measured or whose analyzer answered.
+    """
     evidence = getattr(test_result, "evidence", None)
     if not isinstance(evidence, dict) or not str(evidence.get("routed_by") or "").endswith("_unmet"):
-        return
-    missing = {name: not_rerun[name]
+        return None
+    missing = {name: unmet[name]
                for name in (str(d).split(".", 1)[0] for d in evidence.get("designated") or [])
-               if name in not_rerun}
+               if name in unmet}
     if not missing:
-        return
-    evidence["not_rerun"] = missing
+        return None
+    why = "; ".join(f"{name} gave no result ({reason})" for name, reason in missing.items())
     test_result.verdict = (
-        "designated evidence not measured on the held-out cases: "
-        + "; ".join(f"{name} gave no result ({why})" for name, why in missing.items())
-        + " — unmeasured here, not unreplicated"
-    )
+        f"designated evidence not measured on the held-out cases: {why} — unmeasured here, not unreplicated")
+    return why
 
 
 def finalize_confirmatory_stats(stats_report: "Any") -> None:

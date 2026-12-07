@@ -6,6 +6,27 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed — The held-out M4 pass keeps one record of what it could not measure
+
+- `m4_holdout_detail["unmeasured"]` maps a hypothesis id to the reason its signal has
+  no held-out result (`"expert_knockout gave no result (not run: the 3600s M1 time
+  budget was spent)"`, or `"<signal> has no result on the held-out cases"`), and the
+  pass is `"partial"` exactly when it is not empty. It replaces the per-analyzer
+  `not_rerun`, the per-result `evidence["not_rerun"]` and the id-to-signal form of
+  `unmeasured`; `summary.json` has `m4_holdout_unmeasured` and no longer
+  `m4_holdout_not_rerun`. An analyzer that gave no result and that no hypothesis's
+  test reads no longer makes the pass `"partial"`.
+- `StatsAnalysisAgent.analyze(required_signals=...)` (`plan_stats_input(required=...)`):
+  per-case signals that are tested whatever their rank under `max_signal_tools` and
+  whatever tools the judge selects. The held-out pass passes the signals its
+  hypotheses name, in place of raising the agent's cap for the call. A hypothesis
+  with no `test_signal` (routed on its design text) is under the cap, as on the
+  explore split.
+- `benchmark/runner.py`: `_arch_state` and `_arch_facts` read the pass count through
+  one helper, and the routers are found with `_internals.routing.module_at` (was
+  `_resolve`).
+- The held-out tests share `tests/test_eval_agent/holdout_support.py`.
+
 ### Fixed — The held-out M4 pass re-measures a signal a later M2 report left out
 
 In a judge-driven run on TML-d24-varloop / CharXiv (tag `m14f`) the first M2 report,
@@ -20,21 +41,21 @@ was reported `"confirmed"` with nothing missing.
   on (`RunState.tested_on`), and `holdout_groups` asks that report which analyzers
   the hypothesis's test read; the run's last report is asked only when that one names
   none.
-- The M2 of the held-out pass tests every signal of its analyzers. The cap is put
-  back afterwards, and the correction family is unchanged (the results the
-  hypotheses' tests read).
+- The M2 of the held-out pass always tests the signals the hypotheses name
+  (`required_signals`, first entry above). The correction family is unchanged (the
+  results the hypotheses' tests read).
 - A hypothesis tested on a measured signal on the explore split that has no result
   for it on the held-out split makes the pass `"partial"`:
   `m4_holdout_detail["unmeasured"]` and `summary.json` `m4_holdout_unmeasured` map
-  the hypothesis id to the signal.
+  the hypothesis id to the reason.
 
 Replaying `m14f`'s logs, the held-out pass now names `pass_lens`, `causal_trace` and
 `loop_contrast` (before: `causal_trace` and `loop_contrast`).
 
 `Stages.test_on_holdout` is one implementation for both ways of calling it: a call
 without `groups` (the fixed route, `run_confirm`) is one group whose analyzers run as
-the probe agent last ran them. Those callers' held-out M2 therefore also tests every
-signal of the pinned analyzers; their results and `m4_holdout_detail` are otherwise
+the probe agent last ran them. Those callers' held-out M2 therefore also tests the
+signals the hypotheses name; their results and `m4_holdout_detail` are otherwise
 as before (`runs` and `evidence["analyzer_params"]` are set only when the caller gave
 the arguments). `Stages.analyze` no longer takes `family_of`, `Stages.test_hypotheses`
 no longer takes `not_rerun`, and `correct_over_designated(tester, parts)` takes
@@ -114,7 +135,8 @@ Two things the judge-driven runs on TML-d24-varloop showed about the held-out pa
   the size of the family; `summary.json` gains `m4_holdout_not_rerun`, the diagnose report
   in `run.json` gains `m4_holdout` and `m4_holdout_detail`, and the verdict of a hypothesis
   left without its signal says so (`evidence["not_rerun"]`): unmeasured on the held-out
-  cases, not unreplicated.
+  cases, not unreplicated. (These three records are one now, `unmeasured` by hypothesis:
+  first entry above.)
 
 ### Changed — M4 judges on the one signal a hypothesis names, the critic's ruling counts, and a `--skip-fix` run ends on held-out cases
 

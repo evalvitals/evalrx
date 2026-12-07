@@ -60,9 +60,10 @@ class AutoDiagnoseReport:
         fix_proposal:         Populated by ``run_m5`` when called after ``run``.
         m4_holdout:           Held-out M4 confirmation status (see field note).
         m4_holdout_detail:    What the held-out pass ran: ``analyzers`` pinned,
-                              ``not_rerun`` (analyzer -> reason, non-empty when
-                              the status is ``"partial"``) and ``family`` (how
-                              many results the correction covered, of how many).
+                              ``unmeasured`` (hypothesis id -> why, non-empty
+                              when the status is ``"partial"``), ``family`` (how
+                              many results the correction covered, of how many)
+                              and, on the judge route, the ``runs`` made.
         explore_test_results: Judge-driven run with a held-out pass only: the
                               verdicts M4 gave on the explore split while the
                               judge was steering. ``all_test_results`` then
@@ -89,12 +90,10 @@ class AutoDiagnoseReport:
     #: this run: in-cycle testing is skipped when a confirm split is in play;
     #: under ``JudgePolicy(confirm_on_holdout=True)`` the judge's in-cycle tests
     #: on the explore split are kept in ``explore_test_results``);
-    #: ``"partial"`` — it ran, and at least one pinned analyzer gave no result
-    #: there (``m4_holdout_detail["not_rerun"]``): the hypotheses resting on it
-    #: are unmeasured on the held-out cases, not unreplicated; on the judge
-    #: route also when a hypothesis tested on a measured signal before has no
-    #: result for that signal there (``m4_holdout_detail["unmeasured"]``,
-    #: hypothesis id -> signal);
+    #: ``"partial"`` — it ran, and at least one hypothesis is unmeasured on
+    #: the held-out cases, not unreplicated (``m4_holdout_detail["unmeasured"]``,
+    #: hypothesis id -> why): the analyzer of its signal gave no result there
+    #: or, on the judge route, the signal it was tested on before has none;
     #: ``"failed"`` — the confirm-split re-probe produced nothing, so no
     #: hypothesis could be verified (flagged loudly in the log);
     #: ``None`` — no confirm split / holdout disabled.

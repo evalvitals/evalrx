@@ -109,7 +109,8 @@ class RoutingSession:
         return out
 
 
-def _resolve(layer: Any, path: str) -> Any:
+def module_at(layer: Any, path: str) -> Any:
+    """The submodule of *layer* at the dotted *path* (a router, its experts), or ``None``."""
     module = layer
     for part in path.split("."):
         module = getattr(module, part, None)
@@ -120,7 +121,7 @@ def _resolve(layer: Any, path: str) -> Any:
 
 def _top_k(router: Any, layer: Any, path: str, config: Any) -> "int | None":
     """How many experts a token is sent to, where a router returns only its scores."""
-    parent = _resolve(layer, path.rsplit(".", 1)[0]) if "." in path else layer
+    parent = module_at(layer, path.rsplit(".", 1)[0]) if "." in path else layer
     for holder in (router, parent, config, getattr(config, "text_config", None)):
         for name in ("top_k", "num_experts_per_tok"):
             value = getattr(holder, name, None)
@@ -167,7 +168,7 @@ def _routers(model: "Model", analyzer: str) -> "tuple[Any, DecoderStack, str, li
     stack = decoder_stack(module)
     spec = getattr(model, "spec", None)
     path = getattr(getattr(spec, "module_paths", None), "router", None) or DEFAULT_ROUTER_PATH
-    routers = [_resolve(layer, path) for layer in stack.layers]
+    routers = [module_at(layer, path) for layer in stack.layers]
     if not any(r is not None for r in routers):
         raise ValueError(f"{analyzer}: no decoder layer of {getattr(spec, 'key', '?')} has a router at "
                          f"{path!r} (ModulePaths.router); it reads the routing of a mixture-of-experts model")
@@ -385,7 +386,7 @@ def routing_write_gap(model: "Model", analyzer: str = "this analyzer") -> "str |
                 "only, and the layer picks the experts itself, so a hook on the router cannot change the "
                 "choice (the mixture-of-experts blocks of transformers 5 take the choice their router returns)")
     lone = [i for i, router in enumerate(routers)
-            if router is not None and _resolve(stack.layers[i], experts_path) is None]
+            if router is not None and module_at(stack.layers[i], experts_path) is None]
     if lone:
         return (f"{analyzer}: layers {lone[:8]} have a router and no experts module at {experts_path!r} "
                 "(ModulePaths.experts), so a written choice could not be checked against what the layer runs")
@@ -461,7 +462,7 @@ def routing_override(model: "Model", edits: "Mapping[int, RoutingEdit]",
     handles = []
     for layer in layers:
         handles.append(routers[layer].register_forward_hook(router_hook(layer)))
-        handles.append(_resolve(stack.layers[layer], experts_path).register_forward_pre_hook(
+        handles.append(module_at(stack.layers[layer], experts_path).register_forward_pre_hook(
             experts_hook(layer), with_kwargs=True))
     try:
         with clock:
