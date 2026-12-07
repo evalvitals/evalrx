@@ -90,12 +90,18 @@ def _attention_gap(analyzer: "Analyzer", model: Any) -> "str | None":
     return None
 
 
-def gate(analyzer: "Analyzer", model: Any, cases: "CaseBatch") -> "str | None":
-    """Why *analyzer* cannot run here, or ``None`` when its preconditions hold."""
-    have: frozenset = getattr(model, "capabilities", frozenset()) or frozenset()
-    missing = sorted(c.value for c in set(getattr(analyzer, "requires", ())) - set(have))
-    if missing:
-        return f"model lacks capabilities {missing}"
+def model_gap(analyzer: Any, model: Any) -> "str | None":
+    """Why *analyzer* cannot act on *model* although the model has the capabilities it
+    requires, or ``None``: what the analyzer itself would refuse with at its first case, asked
+    before anything runs. A looped decoder the analysis does not address by step, a residual
+    write the layers' other state makes incomplete, attention the tap cannot edit, heads that
+    do not split, a setting the model cannot run (``config_gap``).
+
+    *analyzer* is an instance or a class. A class answers for everything but its settings:
+    ``config_gap`` is asked of an instance only. The probe catalog of the judge-driven M1 asks
+    this too (:func:`evalrx.probing.catalog.availability`), so both controllers offer the
+    same probes on a model.
+    """
     from evalrx.core.analyzer import looped_stack_gap
 
     gap = looped_stack_gap(analyzer, model)
@@ -118,10 +124,22 @@ def gate(analyzer: "Analyzer", model: Any, cases: "CaseBatch") -> "str | None":
             if gap:
                 return gap
     ask = getattr(analyzer, "config_gap", None)
-    if callable(ask):
+    if callable(ask) and not isinstance(analyzer, type):
         gap = ask(model)
         if gap:
             return gap
+    return None
+
+
+def gate(analyzer: "Analyzer", model: Any, cases: "CaseBatch") -> "str | None":
+    """Why *analyzer* cannot run here, or ``None`` when its preconditions hold."""
+    have: frozenset = getattr(model, "capabilities", frozenset()) or frozenset()
+    missing = sorted(c.value for c in set(getattr(analyzer, "requires", ())) - set(have))
+    if missing:
+        return f"model lacks capabilities {missing}"
+    gap = model_gap(analyzer, model)
+    if gap:
+        return gap
     slots = set(getattr(analyzer, "requires_modalities", ()) or ())
     if slots and not any(getattr(c.inputs, s, None) is not None for c in cases for s in slots):
         return f"no planned case fills a {sorted(slots)} slot"

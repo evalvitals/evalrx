@@ -32,7 +32,9 @@ def atomic_write_json(path: Path, obj: Any) -> None:
     same filesystem) — a crash mid-write leaves the OLD complete file in
     place, never a truncated one. This runs on every single logged event
     (see the design doc's "durability" section for the cost trade-off that
-    was chosen deliberately here, not overlooked).
+    was chosen deliberately here, not overlooked), with one exception: a
+    target-model call, of which an analyzer makes thousands, is written on a
+    timer (``RunLogger._flush_model_calls``).
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp{os.getpid()}")

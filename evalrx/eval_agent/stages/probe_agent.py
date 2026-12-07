@@ -957,8 +957,16 @@ class ProbeAgent:
 
         An override supplies exactly that missing collaborator, so anything in
         ``analyzer_overrides`` survives the second check.
+
+        3. **Can the analysis act on this model at all?** A model can provide the
+           attention maps and still have attention no edit can act on (declared
+           ``unverified``), or layers whose other state makes a residual write
+           incomplete. Those analyzers were offered, chosen, and refused at
+           their first case. :func:`~evalrx.probing.catalog.pre_run_gap` asks
+           before the judge sees them, as the triage controller does.
         """
         from evalrx.eval_agent.stages.probe import StrategyProbe, _carries_trajectories
+        from evalrx.probing.catalog import pre_run_gap
 
         has_traj = data is not None and _carries_trajectories(data)
         starved = StrategyProbe.slot_starved(set(catalog), data, model)
@@ -990,6 +998,10 @@ class ProbeAgent:
                     "not offering analyzer '%s': it explains one input and this "
                     "batch has several", name,
                 )
+                continue
+            gap = pre_run_gap(name, model)
+            if gap:
+                logger.debug("not offering analyzer '%s': %s", name, gap)
                 continue
             keep[name] = desc
         return keep

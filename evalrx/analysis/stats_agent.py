@@ -43,6 +43,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -50,7 +51,7 @@ from pydantic import BaseModel, Field, create_model
 
 from evalrx.agent_runtime.judge_call import JudgeError, ask_judge
 from evalrx.analysis.analysis_module import AnalysisModule, AnalysisReport
-from evalrx.analysis.planner import AnalysisPlanItem, plan_stats_input
+from evalrx.analysis.planner import AnalysisPlanItem, plan_stats_input, required_signal_names
 from evalrx.analysis.prompts.stats_agent import _ANALYSIS_PROMPT, _TOOL_SELECT_PROMPT
 from evalrx.analysis.stats_tools import (
     STATS_TOOL_CATALOG,
@@ -237,6 +238,7 @@ class StatsAnalysisAgent:
         data: "CaseBatch | None" = None,
         extra_figures: "list | None" = None,
         confirmatory: bool = True,
+        required_signals: "Iterable[str] | None" = None,
     ) -> StatsAnalysisReport:
         """Analyze *results* into a :class:`StatsAnalysisReport`.
 
@@ -248,6 +250,11 @@ class StatsAnalysisAgent:
             data:       Labeled cases from M1.  Required to run the statistical
                         tool layer (per-case fail/pass labels).  When ``None``
                         or unlabeled, M2 falls back to threshold rules only.
+            required_signals: Per-case signals (``analyzer.signal`` or the bare
+                        name) to test even when they rank below
+                        ``max_signal_tools`` or the judge's tool selection
+                        leaves their tool out: the signals hypotheses fixed
+                        beforehand named as their test.
 
         Returns:
             :class:`StatsAnalysisReport` — backward-compatible with
@@ -263,6 +270,7 @@ class StatsAnalysisAgent:
             results=results,
             extra_figures=extra_figures,
             confirmatory=confirmatory,
+            required_signals=required_signals,
         )
 
     def analyze_input(
@@ -332,6 +340,7 @@ class StatsAnalysisAgent:
         results: "dict[str, Result]",
         extra_figures: "list | None",
         confirmatory: bool = True,
+        required_signals: "Iterable[str] | None" = None,
     ) -> StatsAnalysisReport:
         """Shared implementation for loop-driven and standalone M2 analysis.
 
@@ -343,7 +352,7 @@ class StatsAnalysisAgent:
 
         # ── Statistical tool layer (select → run → [FDR-correct] → plot) ──
         stats_results, stats_plan, corrected, figures = self._run_stats_tools_input(
-            inp, protocol, confirmatory=confirmatory
+            inp, protocol, confirmatory=confirmatory, required_signals=required_signals
         )
 
         # Merge in analyzer heatmap PNGs forwarded from the run logger.
@@ -391,6 +400,7 @@ class StatsAnalysisAgent:
         inp: StatsInput,
         protocol: "ExperimentProtocol | None",
         confirmatory: bool = True,
+        required_signals: "Iterable[str] | None" = None,
     ) -> tuple[list[StatsToolResult], list[dict[str, Any]], dict[str, Any], list[str]]:
         """Run the statistical tool layer over already-normalized input.
 
@@ -402,7 +412,7 @@ class StatsAnalysisAgent:
         if not self._enable_stats_tools or not has_testable_data(inp):
             return [], [], {}, []
 
-        plan = self._select_plan(inp, protocol)
+        plan = self._select_plan(inp, protocol, required_signals)
 
         stats_results: list[StatsToolResult] = []
         for item in plan:
@@ -517,14 +527,17 @@ class StatsAnalysisAgent:
         self,
         inp: StatsInput,
         protocol: "ExperimentProtocol | None",
+        required_signals: "Iterable[str] | None" = None,
     ) -> list[AnalysisPlanItem]:
         """Select tools: LLM picks from the catalog, deterministic plan otherwise.
 
         The deterministic plan is always the backbone (it guarantees coverage);
         when a judge + protocol are present, the LLM *narrows* it to the chosen
         tools.  Any failure or empty selection falls back to the full plan.
+        The tests of *required_signals* are in the plan whatever their rank and
+        stay in it whatever the judge selects.
         """
-        plan = plan_stats_input(inp, max_signals=self._max_signal_tools)
+        plan = plan_stats_input(inp, max_signals=self._max_signal_tools, required=required_signals)
         if self._judge is None or protocol is None or not plan:
             return plan
         try:
@@ -540,7 +553,9 @@ class StatsAnalysisAgent:
         # the plan when their inputs exist — they carry causal / tensor-level
         # verdicts and must never be silently dropped by name-based narrowing.
         _mandatory = {"mcnemar_evalue", "friedman_nemenyi", "attention_decoding"}
-        filtered = [item for item in plan if item.tool in chosen or item.tool in _mandatory]
+        required = set(required_signal_names(inp, required_signals))
+        filtered = [item for item in plan if item.tool in chosen or item.tool in _mandatory
+                    or (item.config or {}).get("signal") in required]
         return filtered or plan
 
     # ------------------------------------------------------------------

@@ -158,3 +158,71 @@ def test_a_looped_mixture_of_experts_also_gets_the_routing_layers(cell, monkeypa
                     model_obj=looped) == 0
     assert seen["layers"] == with_routing_layers(with_loop_layers(LAYERS))
     assert [x.rule_id for x in seen["layers"] if x.route == "S"][-5:] == ["Sl", "Sx", "Sr", "Sk", "Sw"]
+
+
+# ----------------------------------------------------------------------
+# The protocol says what the model's architecture is
+# ----------------------------------------------------------------------
+
+def _tiny_spec(family: str, *, moe: bool):
+    from types import SimpleNamespace
+
+    from tests import tiny_whitebox as tw
+
+    return SimpleNamespace(key=f"tiny-{family}", loop=tw.LOOPS.get(family), is_moe=moe,
+                           module_paths=SimpleNamespace(router="mlp.gate" if moe else None))
+
+
+def test_the_protocol_of_a_looped_mixture_of_experts_run_states_the_block_the_count_and_the_experts():
+    tw = pytest.importorskip("tests.tiny_whitebox")
+    if not tw.HAS_INKLING_LOOP:
+        pytest.skip("needs transformers with Inkling 2 loop")
+    model = tw.TinyVLM("inkling2_loop")
+    spec = _tiny_spec("inkling2_loop", moe=True)
+    facts = runner._arch_facts(model, spec)
+    assert facts == {"loop": {"passes": 3, "choices": [1, 2, 3, 4, 5], "first_layer": 2, "last_layer": 3,
+                              "n_layers": 6, "n_steps": 10},
+                     "routing": {"router_layers": 6, "n_layers": 6, "n_experts": 8, "top_k": 2}}
+    plain = get(TASK).protocol("tiny")
+    protocol = runner.with_architecture(plain, model, spec)
+    assert protocol.description == plain.description + (
+        " The model is a looped transformer: layers 2 to 3 (counted from 0) of its 6 decoder layers form one "
+        "block that runs 3 times per token in this run (10 layer executions per forward); the checkpoint can "
+        "run the block 1, 2, 3, 4 or 5 times. The model is a mixture-of-experts model: in each of its 6 "
+        "decoder layers a router sends every token to 2 of 8 experts.")
+    assert protocol.metadata["architecture"] == facts and "architecture" not in plain.metadata
+    assert (protocol.task_domain, protocol.success_criteria) == (plain.task_domain, plain.success_criteria)
+    with model.at_loop_passes(2):   # the count is the run's, read when the protocol is made
+        assert runner._arch_facts(model, spec)["loop"]["passes"] == 2
+        assert "runs 2 times per token in this run (8 layer executions" in runner._arch_note(
+            runner._arch_facts(model, spec))
+
+
+def test_the_protocol_of_a_routed_model_without_a_loop_states_the_experts_only():
+    tw = pytest.importorskip("tests.tiny_whitebox")
+    model = tw.TinyVLM("qwen3_moe")
+    facts = runner._arch_facts(model, _tiny_spec("qwen3_moe", moe=True))
+    assert facts == {"routing": {"router_layers": 6, "n_layers": 6, "n_experts": 8, "top_k": 2}}
+    assert runner._arch_note(facts) == ("The model is a mixture-of-experts model: in each of its 6 decoder "
+                                        "layers a router sends every token to 2 of 8 experts.")
+
+
+def test_a_plain_dense_model_keeps_its_protocol_as_the_task_wrote_it():
+    tw = pytest.importorskip("tests.tiny_whitebox")
+    plain = get(TASK).protocol("tiny")
+    assert runner.with_architecture(plain, tw.TinyVLM("qwen2_5_vl"), _tiny_spec("qwen2_5_vl", moe=False)) is plain
+    assert runner._arch_note({}) == ""
+
+
+def test_a_served_or_fixed_count_model_gets_only_what_can_be_known_without_its_module():
+    served = FakeModel(capabilities={Capability.GENERATE})   # no torch module behind it
+    facts = runner._arch_facts(served, get_spec("inkling-2-mini"))
+    assert facts == {"loop": {"passes": None, "choices": [3]}, "routing": {}}
+    assert runner._arch_note(facts) == (
+        "The model is a looped transformer: one block of its decoder layers runs several times per token; "
+        "the number of passes is fixed. The model is a mixture-of-experts model: its layers send every token "
+        "to a few experts chosen by a router.")
+    looped = LoopedFakeModel(lambda prompt, passes: "A", passes=2)
+    note = runner._arch_note(runner._arch_facts(looped, get_spec("dory1.0-4b")))
+    assert note == ("The model is a looped transformer: one block of its decoder layers runs 2 times per "
+                    "token in this run; the checkpoint can run the block 1, 2, 3 or 4 times.")

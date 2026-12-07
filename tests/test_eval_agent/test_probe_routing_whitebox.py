@@ -21,6 +21,7 @@ from evalrx.core.capability import Capability  # noqa: E402
 from evalrx.core.case import CaseBatch, FailureCase, Inputs  # noqa: E402
 from evalrx.core.registry import registry  # noqa: E402
 from evalrx.eval_agent.stages.probe import (  # noqa: E402
+    _ARCH_PRIORITY,
     _FAILURE_MODE_TO_ANALYZERS,
     _SLOT_PRIORITY,
     StrategyProbe,
@@ -47,6 +48,7 @@ def test_every_routed_analyzer_is_registered():
     tables = {
         **{f"failure_mode:{k}": v for k, v in _FAILURE_MODE_TO_ANALYZERS.items()},
         **{f"slot:{k}": v for k, v in _SLOT_PRIORITY.items()},
+        **{f"architecture:{k.value}": v for k, v in _ARCH_PRIORITY.items()},
     }
     unknown = {where: sorted(set(names) - registered) for where, names in tables.items()
                if set(names) - registered}
@@ -107,3 +109,95 @@ def test_m3_prompt_lists_the_white_box_tags():
     for tag in ("visual_neglect", "insufficient_visual_attention", "visual_information_loss",
                 "mislocalized_attention", "late_suppression"):
         assert tag in text and tag in _FAILURE_MODE_TO_ANALYZERS
+
+
+# ----------------------------------------------------------------------
+# Architecture probes: a looped block, expert routing
+# ----------------------------------------------------------------------
+
+LOOP_PROBES = ["loop_contrast", "pass_lens", "pass_patching"]
+ROUTING_PROBES = ["router_usage", "expert_knockout", "routing_patching"]
+_LOOPED_MOE = _WHITE_BOX | {Capability.LOOP_PASSES, Capability.ROUTING}
+
+
+def test_a_looped_moe_vlm_sees_its_architecture_probes_in_a_capped_listing():
+    model = FakeModel(capabilities=_LOOPED_MOE, modalities={"text", "image"})
+    ranked = StrategyProbe().select(model, data=_image_batch())
+    plain = StrategyProbe().select(FakeModel(capabilities=_WHITE_BOX, modalities={"text", "image"}),
+                                   data=_image_batch())
+    # the slot ranking keeps its first place and its order
+    assert ranked[0:12:2] == plain[:6]
+    assert [name for name in ranked if name not in LOOP_PROBES + ROUTING_PROBES] == plain
+    # one probe of each capability in turn, alternating with the slot ranking from the second place
+    assert ranked[1:12:2] == ["loop_contrast", "router_usage", "pass_lens", "expert_knockout",
+                              "pass_patching", "routing_patching"]
+    assert set(LOOP_PROBES + ROUTING_PROBES) <= set(ranked[:12])  # list_probes shows 12 by default
+
+
+def test_a_cap_of_six_keeps_both_the_slot_probes_and_the_architecture_probes():
+    model = FakeModel(capabilities=_LOOPED_MOE, modalities={"text", "image"})
+    ranked = StrategyProbe().select(model, max_analyzers=6, data=_image_batch())
+    plain = StrategyProbe().select(FakeModel(capabilities=_WHITE_BOX, modalities={"text", "image"}),
+                                   max_analyzers=3, data=_image_batch())
+    assert ranked == [plain[0], "loop_contrast", plain[1], "router_usage", plain[2], "pass_lens"]
+
+
+def test_a_looped_text_model_keeps_the_hygiene_audit_first_and_gets_no_routing_probe():
+    looped = FakeModel(capabilities=_WHITE_BOX | {Capability.LOOP_PASSES})
+    ranked = StrategyProbe().select(looped)
+    assert ranked[:6] == ["answer_extraction_audit", "loop_contrast", "termination_audit", "pass_lens",
+                          "arith_audit", "pass_patching"]
+    assert not set(ROUTING_PROBES) & set(ranked)
+
+
+def test_a_model_without_the_capability_is_never_offered_the_architecture_probes():
+    vlm = FakeModel(capabilities=_WHITE_BOX, modalities={"text", "image"})
+    ranked = StrategyProbe().select(vlm, data=_image_batch(),
+                                    hint_failure_modes=["unsettled_iteration", "expert_misrouting"])
+    assert not set(LOOP_PROBES + ROUTING_PROBES) & set(ranked)
+    routed = FakeModel(capabilities=_WHITE_BOX | {Capability.ROUTING}, modalities={"text", "image"})
+    ranked = StrategyProbe().select(routed, data=_image_batch())
+    assert ranked[1:6:2] == ROUTING_PROBES and not set(LOOP_PROBES) & set(ranked)
+
+
+def test_routing_patching_is_not_offered_on_a_batch_without_media():
+    model = FakeModel(capabilities=_LOOPED_MOE, modalities={"text", "image"})
+    text = CaseBatch([FailureCase(inputs=Inputs(prompt="2 + 2 = ?"))])
+    ranked = StrategyProbe().select(model, data=text)
+    assert "routing_patching" in ranked  # no media slot filled is no evidence: nothing is dropped
+    text_only = FakeModel(capabilities=_LOOPED_MOE)
+    assert "routing_patching" not in StrategyProbe().select(text_only, data=text)
+
+
+def test_a_pinned_list_is_not_widened_by_the_architecture_probes():
+    model = FakeModel(capabilities=_LOOPED_MOE, modalities={"text", "image"})
+    pinned = StrategyProbe(priority_override={"vlm": ["modality_ablation", "prompt_contrast"]})
+    assert pinned.select(model, data=_image_batch()) == ["modality_ablation", "prompt_contrast"]
+
+
+@pytest.mark.parametrize("mode, first", [
+    ("unsettled_iteration", "loop_contrast"),
+    ("over_iteration", "pass_lens"),
+    ("expert_misrouting", "router_usage"),
+    ("expert_dependence", "expert_knockout"),
+    ("media_misrouting", "routing_patching"),
+])
+def test_m3_architecture_modes_promote_the_analyzer_that_tests_them(mode, first):
+    model = FakeModel(capabilities=_LOOPED_MOE, modalities={"text", "image"})
+    ranked = StrategyProbe().select(model, data=_image_batch(), hint_failure_modes=[mode])
+    assert ranked[: len(_FAILURE_MODE_TO_ANALYZERS[mode])] == _FAILURE_MODE_TO_ANALYZERS[mode]
+    assert ranked[0] == first
+
+
+def test_m3_prompt_lists_the_architecture_tags():
+    from evalrx.eval_agent.prompts import diagnosis
+
+    text = " ".join(str(v) for v in vars(diagnosis).values() if isinstance(v, str))
+    for tag in ("unsettled_iteration", "over_iteration", "expert_misrouting", "expert_dependence",
+                "media_misrouting"):
+        assert tag in text and tag in _FAILURE_MODE_TO_ANALYZERS
+
+
+def test_every_architecture_probe_is_reachable_from_a_failure_mode():
+    routed = {name for names in _FAILURE_MODE_TO_ANALYZERS.values() for name in names}
+    assert {name for names in _ARCH_PRIORITY.values() for name in names} <= routed

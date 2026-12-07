@@ -41,6 +41,17 @@ class Hypothesis:
                                 This prevents a protective-valued signal (for
                                 example ``n_correct``) from being interpreted
                                 backwards after its effect is observed.
+        test_signal:            The ONE measured signal (``analyzer.signal``) or
+                                strategy contrast whose result decides the claim
+                                — the primary endpoint of the test. M4 routes on
+                                it alone; whatever else ``test_design`` names
+                                (a corroborating signal, a covariate to match
+                                on, a subgroup filter, next cycle's analyzer) is
+                                context. ``""`` = M3 stated that no signal with a
+                                result tests the claim this cycle (M4 does not
+                                judge it); ``None`` = not stated (a hypothesis
+                                from before the field, or built by hand): M4
+                                then routes on ``test_design`` as before.
         status:                 Lifecycle state (:class:`HypothesisStatus`).
         parent_id:              Hypothesis this one was mutated from, if any.
         id:                     Stable identifier.
@@ -54,6 +65,7 @@ class Hypothesis:
     plain_statement: str = ""
     test_design: str = ""
     expected_association: str = ""
+    test_signal: str | None = None
     status: HypothesisStatus = HypothesisStatus.PROPOSED
     parent_id: str | None = None
     id: str = ""
@@ -91,6 +103,7 @@ def hypothesis_to_dict(h: Hypothesis) -> dict[str, Any]:
         "predicted_failure_mode": h.predicted_failure_mode,
         "test_design": h.test_design,
         "expected_association": h.expected_association,
+        "test_signal": h.test_signal,
         "status": h.status.value if h.status else HypothesisStatus.PROPOSED.value,
         "parent_id": h.parent_id,
         "id": h.id,
@@ -114,6 +127,7 @@ def hypothesis_from_dict(data: dict[str, Any]) -> Hypothesis:
         plain_statement=plain,
         test_design=str(data.get("test_design", "")),
         expected_association=str(data.get("expected_association", "")),
+        test_signal=None if data.get("test_signal") is None else str(data["test_signal"]),
         status=status,
         parent_id=data.get("parent_id"),
         id=data.get("id", ""),

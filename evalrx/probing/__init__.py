@@ -21,6 +21,7 @@ from evalrx.probing.catalog import (
     availability,
     describe_probes,
     family_of,
+    pre_run_gap,
     probe_specs,
     spec_for,
 )
@@ -48,6 +49,7 @@ __all__ = [
     "check_params",
     "describe_probes",
     "family_of",
+    "pre_run_gap",
     "probe_specs",
     "spec_for",
     "summarize_result",

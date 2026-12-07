@@ -228,7 +228,8 @@ The judge receives a JSON dump of all analyzer findings and answers with JSON.
 M3 does not parse text: it calls `evalrx.agent_runtime.judge_call.ask_judge`, which
 appends the JSON Schema of the output model to the prompt and validates the reply
 against it. The proposer's answer is a `Proposal` (up to three hypotheses, each with
-`hypothesis`, `plain_statement`, a snake_case `failure_mode`, and optional `test` and
+`hypothesis`, `plain_statement`, a snake_case `failure_mode`, and optional `test`,
+`test_signal` (the one measured signal M4 judges on, or `"none"`) and
 `expected_association`; an empty list means no problem was found). The adversarial
 critic's answer is a `Review` (`keep`/`reject` plus a reason per numbered hypothesis).
 An invalid reply is sent back once with the validation errors; if the second one is

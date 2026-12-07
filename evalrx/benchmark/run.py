@@ -149,6 +149,12 @@ def build_parser(p: argparse.ArgumentParser | None = None) -> argparse.ArgumentP
                         "CONFIRM. Default off = the 50/50 explore/confirm design (M4 screens on "
                         "explore, CONFIRM reserved for the frozen repair); the validation set "
                         "is then not used at all")
+    p.add_argument("--confirm-hypotheses", action=argparse.BooleanOptionalAction, default=None,
+                   help="judge-driven route: after the judge stops, test every proposed hypothesis once "
+                        "on the CONFIRM cases, re-running only the analyzers the hypotheses' tests read, "
+                        "with the arguments the judge used. The held-out verdicts are the run's; the "
+                        "EXPLORE ones are kept beside them. Needs --skip-fix (a repairing run reserves "
+                        "CONFIRM for the frozen candidate) and is on by default with it")
     p.add_argument("--confirm-split", type=float, default=0.5,
                    help="fraction of the main batch reserved as CONFIRM (label-stratified, seed "
                         "20260818); the rest is EXPLORE where M1-M4 and the fix search run. "

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -165,8 +166,26 @@ def label_restating_signals(inp: Any) -> list[str]:
     )
 
 
-def ranked_signal_names(inp: Any, *, max_signals: int | None = None) -> list[str]:
-    """Rank per-case signals by testability rather than insertion order."""
+def required_signal_names(inp: Any, required: "Iterable[str] | None") -> list[str]:
+    """The per-case signals of *inp* that *required* names, by full key or by bare name.
+
+    ``pass_lens.pl_margin_p3`` is named by itself and by ``pl_margin_p3``, in any case.
+    """
+    wanted = {str(name).strip().lower() for name in (required or ()) if str(name).strip()}
+    if not wanted:
+        return []
+    return [signal for signal in (getattr(inp, "per_case", {}) or {})
+            if signal.lower() in wanted or signal.lower().rsplit(".", 1)[-1] in wanted]
+
+
+def ranked_signal_names(inp: Any, *, max_signals: int | None = None,
+                        required: "Iterable[str] | None" = None) -> list[str]:
+    """Rank per-case signals by testability rather than insertion order.
+
+    *max_signals* keeps the highest-ranked. A testable signal that *required*
+    names (:func:`required_signal_names`) is kept whatever its rank: the cap
+    bounds what M2 screens, not what a hypothesis registered as its test.
+    """
     profile = profile_stats_input(inp)
     scored = [
         (_signal_priority(inp, signal, profile), signal)
@@ -175,17 +194,24 @@ def ranked_signal_names(inp: Any, *, max_signals: int | None = None) -> list[str
     ]
     scored.sort(key=lambda item: (-item[0], item[1]))
     names = [name for score, name in scored if score > 0]
-    if max_signals is not None:
-        names = names[:max(0, int(max_signals))]
-    return names
+    if max_signals is None:
+        return names
+    kept = names[:max(0, int(max_signals))]
+    wanted = set(required_signal_names(inp, required))
+    return kept + [name for name in names[len(kept):] if name in wanted]
 
 
 def plan_stats_input(
     inp: Any,
     *,
     max_signals: int | None = None,
+    required: "Iterable[str] | None" = None,
 ) -> list[AnalysisPlanItem]:
-    """Create a deterministic confirmatory plan for a ``StatsInput`` object."""
+    """Create a deterministic confirmatory plan for a ``StatsInput`` object.
+
+    *required* names per-case signals that are planned even when they rank
+    below *max_signals* (see :func:`ranked_signal_names`).
+    """
     labels = getattr(inp, "labels", {}) or {}
     groups = getattr(inp, "groups", None) or {}
     vectors = getattr(inp, "per_case_vectors", {}) or {}
@@ -202,7 +228,7 @@ def plan_stats_input(
                 "planner: dropped %d signal(s) that restate the PASS/FAIL label "
                 "and would crowd the FDR family: %s",
                 len(dropped), ", ".join(dropped))
-        ranked = ranked_signal_names(inp, max_signals=max_signals)
+        ranked = ranked_signal_names(inp, max_signals=max_signals, required=required)
         for key in ranked:
             plan.append(AnalysisPlanItem(
                 tool="signal_label_assoc",

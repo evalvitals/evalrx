@@ -36,6 +36,8 @@ Raw findings (JSON):
   Vision/agent: attention_sink / hallucination / loop / ignored_obs / language_prior_bias
   White-box media flow: visual_neglect / audio_neglect / insufficient_visual_attention /
     visual_information_loss / mislocalized_attention / late_suppression
+  Looped block / expert routing (only when the model has one): unsettled_iteration /
+    over_iteration / expert_misrouting / expert_dependence / media_misrouting
   Text reasoning: computation_slip / chain_break / knowledge_gap / selection_failure /
     overthinking / brittleness / memorization / self_correction_failure
   Harness (suspect these before any mechanism): answer_extraction / truncation /
@@ -52,8 +54,17 @@ failing cases) and answer_extraction_audit.gold_yes (the question's), never on
 extracted_answer, labelled_fail or a correctness flag — those are text or the
 label itself and cannot be evidence; otherwise describe the analyzer or
 intervention that should be run next cycle.
-- expected_association: higher_on_failures if larger/present values of the named
-signal support the hypothesis, or lower_on_failures if smaller/absent values
+- test_signal: the ONE entry of the available evidence list whose result decides
+this claim, copied exactly (a per-case signal such as
+"relative_attention.max_relative_weight", or the strategy name of a contrast such
+as "describe_first"). The verdict rests on this entry alone: a signal you cite
+as corroboration, as a covariate to match on, as a subgroup filter or as next
+cycle's measurement belongs in test, not here. Write "none" when no listed entry
+tests the claim (a claim about a rate, or one that needs an experiment not yet
+run); the hypothesis is then recorded as not testable this cycle, not judged on
+something else.
+- expected_association: higher_on_failures if larger/present values of the
+test_signal support the hypothesis, or lower_on_failures if smaller/absent values
 support it. Pre-register this direction from the claim; do not infer it from an
 observed effect. For an intervention expected to repair failures, use
 higher_on_failures for a fixed_by_* signal.

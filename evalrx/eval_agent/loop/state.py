@@ -45,6 +45,15 @@ class RunState:
     judge: Any = None
     pending_hypotheses: list[Any] = field(default_factory=list)
     probe_results: dict[str, Any] = field(default_factory=dict)
+    #: The arguments each analyzer in ``probe_results`` was last called with, and
+    #: the same for the results ``stats_report`` was computed from.
+    probe_params: dict[str, dict[str, Any]] = field(default_factory=dict)
+    stats_params: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: Per hypothesis (by ``id()``), what it was proposed from or last tested on:
+    #: ``(M2 report, the arguments its analyzers ran with)``. The held-out M4 pass
+    #: asks that report which analyzers the test read (a later report can leave the
+    #: signal out: M2 tests a capped number) and runs them with those arguments.
+    tested_on: dict[int, tuple[Any, dict[str, dict[str, Any]]]] = field(default_factory=dict)
     artifact_pngs: list[Any] = field(default_factory=list)
     failure_modes: Any = None
     probe_search_result: Any = None

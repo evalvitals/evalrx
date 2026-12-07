@@ -116,6 +116,22 @@ class HypothesisTestResult:
     judge_prompt: str = ""
     judge_raw: str = ""
 
+    @property
+    def contested(self) -> bool:
+        """Supported on its signal while M3's critic rejected the claim.
+
+        M4's test is one question: does the named signal differ between failing
+        and passing cases in the predicted direction. It cannot tell a mechanism
+        from a confound, which is what the critic rules on ("failing cases start
+        with a smaller margin, so they have less to lose under any edit"). On
+        tml-d24-varloop / CharXiv all three supported hypotheses were ones the
+        critic had rejected for exactly that, and the run closed as resolved. A
+        contested result keeps its status and its statistics; it is not counted
+        as verified and does not stop the loop.
+        """
+        meta = getattr(self.hypothesis, "metadata", None) or {}
+        return self.status == HypothesisStatus.SUPPORTED and meta.get("critic") == "reject"
+
 
 # Evidence-strength ordering for the P4 depth-tiered stopping criterion.
 _GRADE_ORDER = {"none": 0, "observational": 1, "intervention": 2}
@@ -242,6 +258,7 @@ class HypothesisTester:
         return any(
             r.status == HypothesisStatus.SUPPORTED
             and r.is_consistent_with_protocol
+            and not r.contested
             and _GRADE_ORDER.get(r.evidence_grade, 0) >= need
             for r in test_results
         )
@@ -253,17 +270,45 @@ class HypothesisTester:
         """Return verified, protocol-consistent hypotheses, strongest evidence first.
 
         Sorted by evidence grade (intervention > observational), then
-        confidence.  The first element is the candidate to hand to M5.
+        confidence.  The first element is the candidate to hand to M5. A
+        :attr:`~HypothesisTestResult.contested` result is not among them; it
+        stays a lead for M5 and the fix stage like any hypothesis M4 did not
+        refute.
         """
         supported = [
             r for r in test_results
             if r.status == HypothesisStatus.SUPPORTED and r.is_consistent_with_protocol
+            and not r.contested
         ]
         return sorted(
             supported,
             key=lambda r: (_GRADE_ORDER.get(r.evidence_grade, 0), r.confidence),
             reverse=True,
         )
+
+    def designated_results(
+        self,
+        hypotheses: "list[Hypothesis]",
+        stats_results: "list[StatsToolResult]",
+    ) -> "list[StatsToolResult]":
+        """The M2 results the tests of *hypotheses* read, each once, in first-use order.
+
+        These are the comparisons the hypotheses registered, which makes them the
+        family a held-out pass corrects over (``correct_over_designated``). A
+        hypothesis that names no measured signal contributes nothing.
+        """
+        from evalrx.analysis.stats_tools import _is_outcome_regrade
+
+        usable = [r for r in stats_results if not _is_outcome_regrade(_tool_signal(r))]
+        chosen: "list[StatsToolResult]" = []
+        seen: set[int] = set()
+        for hypothesis in hypotheses:
+            relevant, _global, _routed_by = self._select_results(hypothesis, usable)
+            for result in relevant:
+                if id(result) not in seen:
+                    seen.add(id(result))
+                    chosen.append(result)
+        return chosen
 
     # ------------------------------------------------------------------
     # Internal
@@ -325,6 +370,13 @@ class HypothesisTester:
         )
         if not is_consistent and status == HypothesisStatus.SUPPORTED:
             verdict += " (note: not protocol-consistent — excluded from best candidates)"
+        critic = (hypothesis.metadata or {}).get("critic")
+        if critic == "reject" and status == HypothesisStatus.SUPPORTED:
+            reason = " ".join(str((hypothesis.metadata or {}).get("critic_reason") or "").split())
+            verdict += (" (note: the signal differs as predicted, but the claim is contested — "
+                        "the M3 critic rejected it" + (f": {reason[:300]}" if reason else "")
+                        + "; not counted as verified)")
+            core["evidence"] = {**core["evidence"], "contested": True}
 
         return HypothesisTestResult(
             hypothesis=hypothesis,
@@ -431,6 +483,25 @@ class HypothesisTester:
             chosen = max(pool, key=lambda r: abs(r.effect or 0.0)) if pool else None
             status = HypothesisStatus.INCONCLUSIVE
 
+        if routed_by in ("no_test_signal", "test_signal_unmet"):
+            signal = str(getattr(hypothesis, "test_signal", "") or "")
+            return {
+                "status": HypothesisStatus.INCONCLUSIVE,
+                "effect_size": None,
+                "confidence": 0.0,
+                "verdict": (
+                    "not testable this cycle: no measured signal was named as the one that "
+                    "decides this claim — not judged on other signals (the test design "
+                    "describes the evidence to collect)"
+                    if routed_by == "no_test_signal" else
+                    f"designated evidence not measured this cycle: test_signal {signal} has no "
+                    "M2 result — not judged on other signals (next cycle's M1 targets it)"
+                ),
+                "test_name": "stats_results",
+                "evidence_grade": "unmet",
+                "evidence": {"source": "m2_stats_results", "consulted_tools": consulted,
+                             "routed_by": routed_by, "designated": [signal] if signal else []},
+            }
         if routed_by == "test_design_unmet":
             named = sorted(_identifiers(hypothesis.test_design or ""))[:6]
             return {
@@ -473,7 +544,11 @@ class HypothesisTester:
 
         note = _multiplicity_note(chosen).strip()
         note = f" {note}" if note else ""
-        exp_sign = _expected_sign(hypothesis, _tool_signal(chosen))
+        # the direction the verdict was read with: the preregistered field first
+        # (re-reading the text here printed "predicts HIGHER" beside a supported
+        # LOWER when the design's next sentence gave another signal's direction)
+        exp_sign = (declared_sign if declared_sign is not None
+                    else _expected_sign(hypothesis, _tool_signal(chosen)))
         direction_note = ""
         if exp_sign is not None and status != HypothesisStatus.INCONCLUSIVE:
             direction_note = (
@@ -499,6 +574,7 @@ class HypothesisTester:
             "underpowered": chosen.underpowered,
             "consulted_tools": consulted,
             "routed_by": routed_by,
+            "signal": _tool_signal(chosen),
             "expected_association": expected or "higher_on_failures",
             "evidence_grade": grade,
             "fdr": corrected,
@@ -521,6 +597,12 @@ class HypothesisTester:
         """Split tool results into (relevant signal tools, global tools, routed_by).
 
         Routing priority (P3):
+        0. **test_signal** — the one signal or contrast M3 named as what decides
+           the claim. Its results are the evidence and nothing else is: a design
+           also cites corroborating signals, covariates and subgroup filters, and
+           pooling them let the largest effect among them speak for the claim.
+           ``""`` (M3: nothing measured tests this) and a name with no result are
+           both unmet. ``None`` (not stated) falls through to the design text.
         1. **test_design** — when M3 attached an explicit test design to the
            hypothesis, tools whose signal/strategies overlap it are the
            designated evidence (deterministic routing).
@@ -545,6 +627,13 @@ class HypothesisTester:
         #    is exactly what happened on qwen3.5-2b/bbh_causal_judgement: six
         #    hypotheses about overthinking / counterfactuals / prompt encoding
         #    all "refuted" by that one unrelated (protective) signal.
+        named = getattr(hypothesis, "test_signal", None)
+        if named is not None:
+            if not named:
+                return [], global_res, "no_test_signal"
+            full = [r for r in signal_res if _tool_signal(r) == named]
+            chosen = full or [r for r in signal_res if named in _tool_ids(r, level="signal")]
+            return chosen, global_res, ("test_signal" if chosen else "test_signal_unmet")
         design_raw = hypothesis.test_design or ""
         design_ids = _identifiers(design_raw)
         if design_ids:
@@ -861,6 +950,25 @@ def _signal_results(stats_results: "list[StatsToolResult]") -> "list[StatsToolRe
 def testable_signals(stats_results: "list[StatsToolResult]") -> list[str]:
     """The ``analyzer.signal`` keys M4 has a result to judge a hypothesis on."""
     return list(dict.fromkeys(filter(None, map(_tool_signal, _signal_results(stats_results)))))
+
+
+def measured_identifiers(stats_results: "list[StatsToolResult]") -> set[str]:
+    """Every name a ``test_signal`` can take: the signal keys, their bare names and
+    the strategy names of the results M4 can judge on."""
+    measured: set[str] = set()
+    for result in _signal_results(stats_results):
+        measured |= _tool_ids(result, level="signal")
+    return measured
+
+
+def normalise_test_signal(value: "str | None") -> "str | None":
+    """``None`` when M3 left the field out, ``""`` for an explicit "none", else the
+    name lower-cased and stripped of quotes, backticks and a "strategy contrast vs" lead."""
+    if value is None:
+        return None
+    text = str(value).strip().strip("`'\" ").lower()
+    text = re.sub(r"^strategy contrast vs\s*", "", text).strip("`'\" ")
+    return "" if text in ("", "none", "null", "n/a") else text
 
 
 def unmeasured_identifiers(test_design: str, stats_results: "list[StatsToolResult]") -> set[str]:

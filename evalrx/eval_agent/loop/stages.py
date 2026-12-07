@@ -11,12 +11,14 @@ read, the default M3 agent, the token count).
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from evalrx.eval_agent.hypothesis import hypothesis_id
 from evalrx.eval_agent.loop.metadata import (
     _log_generated_tools,
     _make_intervention_result_from_test,
@@ -63,6 +65,11 @@ class Stages:
     explore_question: str = ""
     signal_recipes: list[Any] = field(default_factory=list)
     bridge_analyzer_name: str = "explored"
+    #: detail of the last :meth:`test_on_holdout` call: ``analyzers`` pinned,
+    #: ``unmeasured`` (hypothesis id -> why its signal has no result there),
+    #: ``family`` (size of the correction family) and, when the caller gave the
+    #: arguments, the ``runs`` made
+    last_holdout: dict[str, Any] = field(default_factory=dict)
 
     def _emit(self, name: str, build: "Any") -> None:
         """Emit one stage payload; never raises into the pipeline."""
@@ -373,17 +380,22 @@ class Stages:
         )
         _dt = time.monotonic() - _t0
         timings["m2"] = timings.get("m2", 0.0) + _dt
+        self._record_stats(cycle, stats_report, _dt, log=log)
+        return stats_report
+
+    def _record_stats(self, cycle: int, stats_report: "Any", duration_sec: float, *,
+                      log: bool = True, emit: bool = True) -> None:
+        """Write one M2 report to the run log and, with *emit*, as the cycle's contract payload."""
         if log and self.run_logger:
-            self.run_logger.log_analysis(cycle, stats_report, duration_sec=_dt)
+            self.run_logger.log_analysis(cycle, stats_report, duration_sec=duration_sec)
             _log_generated_tools(self.run_logger, cycle, "m2_stats", self.stats_agent)
-        if self.emitter is not None:
+        if emit and self.emitter is not None:
             from evalrx.contract.emit import from_stats_report
 
             self._emit(f"c{cycle}.m2", lambda: from_stats_report(
                 stats_report, trace_id=self.emitter.trace_id, cycle=cycle,
-                raw_results_ref=f"contract/c{cycle}.m1.json", duration_sec=_dt,
+                raw_results_ref=f"contract/c{cycle}.m1.json", duration_sec=duration_sec,
             ))
-        return stats_report
 
     def diagnose(
         self, cycle: int, stats_report: "Any", prior_cycles: "list[Any]",
@@ -471,18 +483,30 @@ class Stages:
         test read (``"confirm_holdout"`` for the held-out pass) BEFORE the
         result is logged, so the marker reaches the run log too."""
         _t0 = time.monotonic()
+        test_results = self._run_tests(hypotheses, stats_report, data, split_label)
+        _dt = time.monotonic() - _t0
+        timings["m4"] = timings.get("m4", 0.0) + _dt
+        self._record_tests(cycle, test_results, data, _dt, log=log, split_label=split_label)
+        return test_results
+
+    def _run_tests(self, hypotheses: "list[Any]", stats_report: "Any", data: "Any",
+                   split_label: "str | None") -> "list[Any]":
+        """Test *hypotheses* against one M2 report and mark each result; nothing is logged."""
         test_results = self.hypothesis_tester.test(
             hypotheses,
             stats_report,
             data,
             protocol=self.protocol,
         )
-        _dt = time.monotonic() - _t0
-        timings["m4"] = timings.get("m4", 0.0) + _dt
         for tr in test_results:
             tr.hypothesis.status = tr.status
             if split_label and isinstance(getattr(tr, "evidence", None), dict):
                 tr.evidence["split"] = split_label
+        return test_results
+
+    def _record_tests(self, cycle: int, test_results: "list[Any]", data: "Any", _dt: float, *,
+                      log: bool = True, split_label: "str | None" = None) -> None:
+        """Write one cycle's M4 results to the run log and as the cycle's contract payload."""
         if log and self.run_logger:
             # M4 results are logged through the surgery slot.
             for tr in test_results:
@@ -507,7 +531,6 @@ class Stages:
                     self.hypothesis_tester.stopping_criteria_met(test_results, self.protocol)
                 ),
             ))
-        return test_results
 
     def test_on_holdout(
         self,
@@ -515,26 +538,70 @@ class Stages:
         confirm: "Any",
         analyzer_names: "list[str]",
         timings: "dict[str, float]",
+        *,
+        groups: "list[tuple[list[Any], dict[str, dict[str, Any]]]] | None" = None,
     ) -> "tuple[list[Any], str]":
         """The M4 pass — on the held-out confirm split.
 
         With a confirm split in play this is the ONLY hypothesis test: M3's
-        hypotheses are taken straight to data M1/M2/M3 never mined. The same
-        analyzers as the last explore cycle are re-run on the confirm split
-        (pinned via ``ProbeAgent.probe(analyzers=)`` — a fresh judge selection
-        could miss the designated signals); with no names to pin (a reloaded
-        run without a stats report) the probe agent selects normally.
+        hypotheses are taken straight to data M1/M2/M3 never mined. The
+        analyzers in *analyzer_names* are re-run on the confirm split (pinned
+        via ``ProbeAgent.probe(analyzers=)`` — a fresh judge selection could
+        miss the designated signals), as the probe agent last ran them; with no
+        names to pin (a reloaded run without a stats report) the probe agent
+        selects normally.
 
-        Returns ``(test_results, status)`` with status ``"confirmed"`` (the
-        pass ran) or ``"failed"`` (the confirm re-probe produced nothing — no
-        hypothesis can be verified this run).
+        ``groups`` is for a caller that knows which arguments each analyzer was
+        called with when a hypothesis was tested: ``[(hypotheses, {analyzer:
+        arguments})]``, every hypothesis in one group; *analyzer_names* is then
+        not read. A judge that calls ``pass_lens`` with ``target="prediction"``,
+        tests a hypothesis, then calls it with ``target="gold"`` and tests two
+        more has hypotheses that read the same signal names off two different
+        measurements. Each distinct (analyzer, arguments) pair is run once,
+        with exactly those arguments; M2 runs once per group, on that group's
+        results, and M4 tests each group's hypotheses on its own report. The
+        contract payload ``c-1.m2`` holds the first group's report (the run log
+        every group's), ``c-1.m4`` every hypothesis's result. Without
+        ``groups`` the pass is one group.
+
+        M2 tests its highest-ranked signals up to a cap, and the ranking is
+        made on the cases at hand, so a signal a hypothesis named can fall below
+        it. The signals the hypotheses name (``test_signal``) are passed to M2
+        as required. Multiplicity is corrected over the results the hypotheses'
+        tests read, in all groups together, not over every signal the re-run
+        analyzers emit: the hypotheses were fixed before this split was touched
+        (:func:`correct_over_designated`).
+
+        Returns ``(test_results, status)`` with status ``"confirmed"`` (every
+        hypothesis that names a signal was measured), ``"partial"`` (the pass
+        ran, and for at least one hypothesis the analyzer of its signal gave no
+        result on this split — out of time, failed, or filtered — so it is
+        unmeasured here, not unreplicated) or ``"failed"`` (the confirm
+        re-probe produced nothing — no hypothesis can be verified this run).
+        :attr:`last_holdout` holds the detail: the analyzers pinned, per
+        hypothesis id why it is ``unmeasured``, the size of the correction
+        family and, with ``groups``, the ``runs`` made.
         """
-        pinned = [n for n in analyzer_names if not n.startswith("generated:")]
+        exact = bool(groups)
+        if not groups:
+            groups = [(list(hypotheses), {name: {} for name in analyzer_names})]
+        plan = [(list(members), {n: dict(p or {}) for n, p in settings.items()
+                                 if not n.startswith("generated:")})
+                for members, settings in groups]
+        runs: dict[str, tuple[str, dict[str, Any]]] = {}       # first-use order
+        for _members, settings in plan:
+            for name, params in settings.items():
+                runs.setdefault(_run_key(name, params), (name, params))
+        pinned = list(dict.fromkeys(name for name, _params in runs.values()))
+        unmeasured: dict[str, str] = {}
+        self.last_holdout = {"analyzers": pinned, "unmeasured": unmeasured, "family": None}
+        if exact:
+            self.last_holdout["runs"] = [{"analyzer": n, "params": p} for n, p in runs.values()]
         logger.info(
-            "M4 (held-out): testing %d hypothesis(es) on the %d-case confirm "
-            "split (analyzers: %s)",
-            len(hypotheses), len(list(confirm)),
-            ", ".join(pinned) or "<probe agent's own selection>",
+            "M4 (held-out): testing %d hypothesis(es) on the %d-case confirm split "
+            "(%d run(s) of %s, %d group(s) of analyzer arguments)",
+            len(hypotheses), len(list(confirm)), len(runs),
+            ", ".join(pinned) or "<probe agent's own selection>", len(plan),
         )
         # Stamped BEFORE probe() (not just before log_probe below): ProbeAgent
         # tags every model call it makes with whatever current_cycle reads AT
@@ -543,38 +610,219 @@ class Stages:
         # re-probe's model calls with the previous explore cycle's number.
         if self.run_logger:
             self.run_logger.current_cycle = -1
+        done: dict[str, Any] = {}
+        missing: dict[str, str] = {}
+        measured: list[dict[str, Any]] = []                     # per group: its analyzers' results
         _t0 = time.monotonic()
-        if pinned:
-            probe_results = self.probe_agent.probe(
-                self.model, confirm, protocol=self.protocol,
-                prior_hypotheses=hypotheses or None, analyzers=pinned,
-            )
-        else:
-            probe_results = self.probe_agent.probe(
-                self.model, confirm, protocol=self.protocol,
-                prior_hypotheses=hypotheses or None,
-            )
-        timings["m4_holdout_m1"] = timings.get("m4_holdout_m1", 0.0) + (
-            time.monotonic() - _t0)
-        if not probe_results:
+        for _members, settings in plan:
+            todo = {n: p for n, p in settings.items()
+                    if _run_key(n, p) not in done and _run_key(n, p) not in missing}
+            results: dict[str, Any] = {}
+            if todo or not (exact or settings):
+                call: dict[str, Any] = {"analyzers": list(todo)} if todo else {}   # no names: the agent selects
+                if exact:      # the arguments named here and nothing replayed from an earlier call
+                    call.update(analyzer_params={n: p for n, p in todo.items() if p} or None, exact=True)
+                results = self.probe_agent.probe(
+                    self.model, confirm, protocol=self.protocol,
+                    prior_hypotheses=hypotheses or None, **call)
+                if not todo:
+                    todo = {name: {} for name in results}
+                    settings.update(todo)
+                reasons = dict(getattr(self.probe_agent, "_failed_analyzers", None) or {})
+                for name, params in todo.items():
+                    if name in results:
+                        done[_run_key(name, params)] = results[name]
+                    else:
+                        missing[_run_key(name, params)] = str(reasons.get(name) or "produced no result")
+            mine = {n: done[_run_key(n, p)] for n, p in settings.items() if _run_key(n, p) in done}
+            if mine:
+                self.bridge_signals(mine, confirm)
+            fresh = {**results, **{n: r for n, r in mine.items() if n not in settings}}
+            if fresh and self.run_logger:
+                self.run_logger.log_probe(
+                    -1, fresh, schema=getattr(self.probe_agent, "last_schema", None), cases=confirm,
+                )
+            measured.append(mine)
+        timings["m4_holdout_m1"] = timings.get("m4_holdout_m1", 0.0) + (time.monotonic() - _t0)
+
+        several = {name for name, _params in runs.values()
+                   if sum(1 for other, _p in runs.values() if other == name) > 1}
+        why_missing = {            # an analyzer run more than one way says which run is missing
+            key: (f"with {json.dumps(runs[key][1], sort_keys=True, default=str)}: {why}"
+                  if runs[key][0] in several else why)
+            for key, why in missing.items()}
+        if not done:
             logger.warning(
                 "M4 (held-out): the confirm-split re-probe produced no results "
                 "— no hypothesis can be verified this run."
             )
+            for members, settings in plan:
+                gone = "; ".join(f"{n}: {why_missing[_run_key(n, p)]}" for n, p in settings.items())
+                unmeasured.update({
+                    hypothesis_id(h): "no analyzer gave a result on the held-out cases" + (f" ({gone})" if gone else "")
+                    for h in members if getattr(h, "test_signal", None) != ""})
             return [], "failed"
-        self.bridge_signals(probe_results, confirm)
-        if self.run_logger:
-            self.run_logger.log_probe(
-                -1, probe_results,
-                schema=getattr(self.probe_agent, "last_schema", None),
-                cases=confirm,
+        if missing:
+            logger.warning(
+                "M4 (held-out): %d of %d run(s) gave no result on the confirm split (%s) — "
+                "the hypotheses resting on them are unmeasured here.",
+                len(missing), len(runs),
+                "; ".join(f"{runs[key][0]}: {why}" for key, why in why_missing.items()),
             )
-        stats_confirm = self.analyze(
-            -1, probe_results, confirm, [], timings, confirmatory=True
-        )
-        results = self.test_hypotheses(-1, hypotheses, stats_confirm, confirm, timings,
-                              split_label="confirm_holdout")
-        return results, "confirmed"
+
+        # (hypotheses, M2 report, analyzers without a result, arguments, M2 seconds or None)
+        parts: list[tuple[list[Any], Any, dict[str, str], dict[str, dict[str, Any]], "float | None"]] = []
+        for (members, settings), probe_results in zip(plan, measured):
+            unmet = {n: why_missing[_run_key(n, p)] for n, p in settings.items()
+                     if _run_key(n, p) in missing}
+            if not probe_results:                   # every run of this group is missing
+                parts.append((members, _report_without_results(repr(self.model)), unmet, settings, None))
+                continue
+            _t1 = time.monotonic()
+            named = [str(h.test_signal) for h in members if getattr(h, "test_signal", None)]
+            report = self.stats_agent.analyze(
+                probe_results, model_name=repr(self.model), protocol=self.protocol,
+                data=confirm, extra_figures=[], confirmatory=True,
+                **({"required_signals": named} if named else {}),
+            )
+            _dt = time.monotonic() - _t1
+            timings["m2"] = timings.get("m2", 0.0) + _dt
+            if len(plan) > 1 and isinstance(getattr(report, "evidence_chain", None), list):
+                report.evidence_chain.insert(0, "Held-out group, analyzer arguments: " + (
+                    "; ".join(f"{n} {json.dumps(p, sort_keys=True, default=str)}"
+                              for n, p in settings.items()) or "none"))
+            parts.append((members, report, unmet, settings, _dt))
+        corrected = correct_over_designated(
+            self.hypothesis_tester,
+            [(members, report) for members, report, _unmet, _settings, dt in parts if dt is not None]) or {}
+        self.last_holdout["family"] = (
+            {"n_tested": int(corrected.get("n_tested") or 0),
+             "n_results": int(corrected.get("n_results") or 0)}
+            if corrected.get("family") == "designated" else None)
+        emitted = False
+        for _members, report, _unmet, _settings, dt in parts:
+            if dt is not None:
+                self._record_stats(-1, report, dt, emit=not emitted)
+                emitted = True
+
+        _t2 = time.monotonic()
+        tested: dict[int, Any] = {}
+        for members, report, unmet, settings, _dt_m2 in parts:
+            for tr in self._run_tests(members, report, confirm, "confirm_holdout"):
+                why = _unmeasured(tr, unmet)
+                if why:
+                    unmeasured[hypothesis_id(tr.hypothesis)] = why
+                if exact:
+                    _note_analyzer_params(tr, settings)
+                tested[id(tr.hypothesis)] = tr
+        results_m4 = [tested[id(h)] for h in hypotheses if id(h) in tested]
+        _dt4 = time.monotonic() - _t2
+        timings["m4"] = timings.get("m4", 0.0) + _dt4
+        self._record_tests(-1, results_m4, confirm, _dt4, split_label="confirm_holdout")
+        return results_m4, ("partial" if unmeasured else "confirmed")
+
+def _run_key(name: str, params: "dict[str, Any] | None") -> str:
+    """One analyzer call as a key: the same name and arguments are the same run."""
+    return f"{name} {json.dumps(params or {}, sort_keys=True, default=str)}"
+
+
+def _report_without_results(model_name: str) -> "Any":
+    """An M2 report for hypotheses none of whose analyzers gave a result.
+
+    It carries one entry that measured nothing. With no entry at all the tester
+    takes the path for a run that has no M2, and may judge a hypothesis on the
+    labels alone; with this one a named signal is found missing, which it is.
+    """
+    from evalrx.analysis.stats_agent import StatsAnalysisReport
+    from evalrx.analysis.stats_tools import StatsToolResult
+
+    why = "No analyzer of this group gave a result on the held-out cases."
+    return StatsAnalysisReport(
+        model_name=model_name, findings=[], severity="none", narrative="", raw_results={},
+        conclusion=why, stats_results=[StatsToolResult(tool="not_measured", ok=False, summary=why)],
+    )
+
+
+def _note_analyzer_params(test_result: "Any", settings: "dict[str, dict[str, Any]]") -> None:
+    """Record on a held-out result the arguments its analyzers were run with."""
+    evidence = getattr(test_result, "evidence", None)
+    if not isinstance(evidence, dict):
+        return
+    cited = [str(evidence.get("signal") or ""), *(str(d) for d in evidence.get("designated") or [])]
+    used = {name: settings[name] for name in (c.split(".", 1)[0] for c in cited) if name in settings}
+    if used:
+        evidence["analyzer_params"] = used
+
+
+def correct_over_designated(
+    tester: "Any", parts: "list[tuple[list[Any], Any]]",
+) -> "dict[str, Any] | None":
+    """Correct held-out M2 reports over the results the hypotheses' tests read.
+
+    ``StatsAgent.analyze`` corrects over every result it computed. On the split
+    the hypotheses were mined from that is the family: any of those signals
+    could have become a hypothesis. On held-out cases the hypotheses are fixed
+    beforehand and each names what decides it, so those comparisons are the
+    ones at stake; the other signals the re-run analyzers emit are not being
+    tested. On babyvision_choice / TML-d24-varloop the held-out pass corrected
+    21 results for 8 hypotheses that named 6 of them.
+
+    *parts* is ``[(hypotheses, the report their tests read)]``, one entry per
+    group of analyzer arguments. The family is the results those tests read in
+    all the reports together: one correction, not one per report. A result two
+    groups both read is counted once per group. Each report's
+    ``corrected_rejections`` is set to the joint result, with its own
+    all-results correction under ``all_results``; the results outside the
+    family keep the verdict of that correction. Returns the new
+    ``corrected_rejections``, or ``None`` when nothing was changed: a tester
+    that cannot say what it reads, or hypotheses that name no measured result.
+    """
+    pick = getattr(tester, "designated_results", None)
+    if pick is None:
+        return None
+    reports = [(report, list(getattr(report, "stats_results", None) or [])) for _h, report in parts]
+    family = [result for (hypotheses, _report), (_r, results) in zip(parts, reports) if results
+              for result in pick(hypotheses, results)]
+    if not family:
+        return None
+    from evalrx.analysis.stats_tools import fdr_correct
+
+    n_results = sum(len(results) for _report, results in reports)
+    joint = fdr_correct(family)
+    joint.update(family="designated", n_results=n_results)
+    survivors = ", ".join(joint.get("rejected_result_keys") or []) or "none"
+    where = f"of {n_results}" + (f" in {len(parts)} groups of analyzer arguments" if len(parts) > 1 else "")
+    for report, _results in reports:
+        before = dict(getattr(report, "corrected_rejections", None) or {})
+        report.corrected_rejections = {**joint, "all_results": before}
+        chain = getattr(report, "evidence_chain", None)
+        if isinstance(chain, list):
+            chain[:] = [line for line in chain if not str(line).startswith("FDR (")]
+            chain.append(
+                f"FDR ({joint.get('method') or 'none'}, over the {joint.get('n_tested', 0)} "
+                f"result(s) the hypotheses' tests name, {where}) survivors: {survivors}"
+            )
+    return reports[0][0].corrected_rejections
+
+
+def _unmeasured(test_result: "Any", unmet: "dict[str, str]") -> "str | None":
+    """Why a held-out verdict has no value for its signal, when its analyzer gave no result.
+
+    *unmet* is analyzer -> reason. The verdict is rewritten to say so; ``None``
+    (and nothing changed) for a result that was measured or whose analyzer answered.
+    """
+    evidence = getattr(test_result, "evidence", None)
+    if not isinstance(evidence, dict) or not str(evidence.get("routed_by") or "").endswith("_unmet"):
+        return None
+    missing = {name: unmet[name]
+               for name in (str(d).split(".", 1)[0] for d in evidence.get("designated") or [])
+               if name in unmet}
+    if not missing:
+        return None
+    why = "; ".join(f"{name} gave no result ({reason})" for name, reason in missing.items())
+    test_result.verdict = (
+        f"designated evidence not measured on the held-out cases: {why} — unmeasured here, not unreplicated")
+    return why
 
 
 def finalize_confirmatory_stats(stats_report: "Any") -> None:

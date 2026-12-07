@@ -631,7 +631,7 @@ class VLDiagnoseLoop:
         if self.run_logger and stats_report is not None:
             self.run_logger.log_analysis(0, stats_report)
 
-        test_results, m4_holdout_status = self._m4_verdicts(
+        test_results, m4_holdout_status, m4_holdout_detail = self._m4_verdicts(
             hypotheses, stats_report, data, confirm, timings,
         )
         verified = self.hypothesis_tester.best_hypotheses(test_results)
@@ -647,6 +647,7 @@ class VLDiagnoseLoop:
             final_stats_report=stats_report,
             store=self.store,
             m4_holdout=m4_holdout_status,
+            m4_holdout_detail=m4_holdout_detail,
             _run_id=self._run_id,
         )
         return self._end_run(report, timings)
@@ -673,23 +674,27 @@ class VLDiagnoseLoop:
     def _m4_verdicts(
         self, hypotheses: "list[Any]", stats_report: "Any", data: "CaseBatch",
         confirm: "CaseBatch | None", timings: dict[str, float],
-    ) -> "tuple[list[Any], str | None]":
-        """run_confirm's M4: the held-out pass when there is held-out data, else in-sample."""
+    ) -> "tuple[list[Any], str | None, dict[str, Any]]":
+        """run_confirm's M4: the held-out pass when there is held-out data, else in-sample.
+
+        Returns the verdicts, the held-out status and its detail (both empty in-sample)."""
         if not hypotheses:
             logger.info("run_confirm: no hypotheses to confirm.")
-            return [], None
+            return [], None, {}
         for h in hypotheses:
             self.store.add_hypothesis(h)
         holdout_target = self._holdout_target(confirm)
         if holdout_target is None:
-            return self.stages().test_hypotheses(0, hypotheses, stats_report, data, timings), None
+            return self.stages().test_hypotheses(0, hypotheses, stats_report, data, timings), None, {}
         # The one M4 pass, on held-out data (never the explore stats the
         # hypotheses were mined from). The analyzer set to re-run there is
         # recovered from the supplied/regenerated stats report's signal keys;
         # with none recoverable the probe agent selects on the holdout itself.
-        return self.stages().test_on_holdout(
+        stages = self.stages()
+        results, status = stages.test_on_holdout(
             hypotheses, holdout_target, _analyzer_names_from_stats(stats_report), timings,
         )
+        return results, status, dict(stages.last_holdout)
 
     def run_m5(
         self,

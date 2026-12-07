@@ -108,8 +108,9 @@ class ToolRegistry:
         if spec.name == "stop" and action.params.get("resolved") and not board.has_supported_hypothesis():
             return ToolOutcome(
                 False,
-                "cannot declare success: no statistically supported, "
-                "protocol-consistent hypothesis yet — call test_hypothesis first",
+                "cannot declare success: no statistically supported, protocol-consistent "
+                "hypothesis that the hypothesis critic did not reject — test one, gather "
+                "evidence that answers the critic's objection, or stop with resolved=false",
                 error="no_supported_hypothesis",
             )
 
@@ -265,6 +266,7 @@ def _run_probe(loop: Any, state: RunState) -> "Callable[[EvidenceBoard, dict], T
             if not probe_results:
                 return ToolOutcome(False, "M1 produced no probe results", error="empty")
             state.probe_results = probe_results
+            state.probe_params = {}              # M1's own selection runs with the defaults
             state.artifact_pngs = artifact_pngs
             board.probe_findings = _summarize_probe(probe_results)
             summary = f"ran {len(probe_results)} analyzer(s): {sorted(probe_results)}"
@@ -305,6 +307,8 @@ def _run_probe(loop: Any, state: RunState) -> "Callable[[EvidenceBoard, dict], T
         # Named calls ADD evidence: the judge is assembling a picture one probe
         # at a time, so an earlier probe's findings must survive a later call.
         state.probe_results = {**state.probe_results, **probe_results}
+        state.probe_params.update(
+            {n: dict(call_params.get(n) or {}) for n in names if n in probe_results})
         state.artifact_pngs = list(state.artifact_pngs) + list(artifact_pngs)
         board.probe_findings = _summarize_probe(state.probe_results)
         state.cycle += 1
@@ -325,6 +329,7 @@ def _run_stats(loop: Any, state: RunState) -> "Callable[[EvidenceBoard, dict], T
             state.timings, confirmatory=confirmatory,
         )
         state.stats_report = stats_report
+        state.stats_params = {n: dict(p) for n, p in state.probe_params.items()}
         board.stats_findings = _summarize_stats(stats_report)
         board.stats_confirmatory = confirmatory and not getattr(
             stats_report, "descriptive_only", False
@@ -437,6 +442,8 @@ def _propose_hypotheses(loop: Any, state: RunState) -> "Callable[[EvidenceBoard,
             loop.store.add_hypothesis(h)
         state.all_hypotheses.extend(diag.hypotheses)
         state.pending_hypotheses = list(diag.hypotheses)
+        for h in diag.hypotheses:                # the measurements these were stated about
+            state.tested_on[id(h)] = (state.stats_report, state.stats_params)
         board.hypotheses = [
             {
                 "statement": h.statement,
@@ -449,6 +456,23 @@ def _propose_hypotheses(loop: Any, state: RunState) -> "Callable[[EvidenceBoard,
         return ToolOutcome(True, f"proposed {len(diag.hypotheses)} hypothesis(es)", payload=diag)
 
     return handler
+
+
+def _board_entry(tr: Any) -> dict[str, Any]:
+    """One M4 result as the judge reads it on the board."""
+    entry = {
+        "statement": tr.hypothesis.statement,
+        "failure_mode": tr.hypothesis.predicted_failure_mode,
+        "status": tr.status.value,
+        "is_consistent_with_protocol": tr.is_consistent_with_protocol,
+        "effect_size": tr.effect_size,
+        "confidence": tr.confidence,
+    }
+    if tr.contested:
+        # why a supported hypothesis does not let the run stop as resolved
+        entry["contested"] = True
+        entry["critic_reason"] = str((tr.hypothesis.metadata or {}).get("critic_reason") or "")[:400]
+    return entry
 
 
 def _test_hypothesis(loop: Any, state: RunState) -> "Callable[[EvidenceBoard, dict], ToolOutcome]":
@@ -464,22 +488,16 @@ def _test_hypothesis(loop: Any, state: RunState) -> "Callable[[EvidenceBoard, di
         )
         for tr in test_results:
             tr.hypothesis.status = tr.status
+            state.tested_on[id(tr.hypothesis)] = (state.stats_report, state.stats_params)
         state.all_test_results.extend(test_results)
         state.pending_hypotheses = []
-        board.hypotheses = [
-            {
-                "statement": tr.hypothesis.statement,
-                "failure_mode": tr.hypothesis.predicted_failure_mode,
-                "status": tr.status.value,
-                "is_consistent_with_protocol": tr.is_consistent_with_protocol,
-                "effect_size": tr.effect_size,
-                "confidence": tr.confidence,
-            }
-            for tr in state.all_test_results
-        ]
+        board.hypotheses = [_board_entry(tr) for tr in state.all_test_results]
         n_supported = sum(1 for tr in test_results if tr.status.value == "supported")
+        n_contested = sum(1 for tr in test_results if tr.contested)
         return ToolOutcome(
-            True, f"tested {len(test_results)} hypothesis(es), {n_supported} supported",
+            True, f"tested {len(test_results)} hypothesis(es), {n_supported} supported"
+            + (f" ({n_contested} of them contested by the hypothesis critic: the signal differs as "
+               "predicted, the claim is not verified)" if n_contested else ""),
             payload=test_results,
         )
 
@@ -677,8 +695,9 @@ def build_default_registry(loop: Any, state: RunState) -> ToolRegistry:
         name="stop",
         description=(
             "End the investigation. params.resolved (bool): true only once a "
-            "hypothesis has been tested and is statistically supported and "
-            "protocol-consistent — otherwise it is rejected. params.reason (str)."
+            "hypothesis has been tested and is statistically supported, "
+            "protocol-consistent and not contested (marked contested = the hypothesis "
+            "critic rejected the claim) — otherwise it is rejected. params.reason (str)."
         ),
         params_schema={
             "type": "object",

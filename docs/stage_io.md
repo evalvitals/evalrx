@@ -376,7 +376,46 @@ all hypotheses assumed consistent).
 evidence gap / sample adequacy / control cleanliness),
 `evidence_grade` (`"intervention"` causal > `"observational"`
 correlational > `"none"`), `verdict` (NL one-liner), `evidence` (stats +
-group sizes).
+group sizes; `routed_by` and `signal` say which M2 result decided), and the
+property `contested` (supported, and the M3 critic rejected the claim: not
+counted by `best_hypotheses` or `stopping_criteria_met`).
+
+**Routing.** A hypothesis with a `test_signal` is judged on that one signal or
+strategy contrast (`routed_by="test_signal"`); `""` means M3 stated that
+nothing measured tests it (`"no_test_signal"`, inconclusive, not judged on
+anything else) and a name with no result is `"test_signal_unmet"`.
+`test_signal=None` (not stated) keeps the routing on `test_design`.
+
+**Held-out pass.** `Stages.test_on_holdout` re-runs the pinned analyzers on the
+held-out split and tests every hypothesis there. The multiplicity correction
+covers the results the hypotheses' tests read (`corrected_rejections` with
+`family: "designated"`; the all-results correction is kept under
+`all_results`). Its status is `"confirmed"`, `"partial"` (a hypothesis is
+unmeasured on that split: `AutoDiagnoseReport.m4_holdout_detail["unmeasured"]`
+maps its id to the reason, and its verdict says the same) or `"failed"` (no
+analyzer gave a result). An analyzer that gave no result and that no
+hypothesis's test reads leaves the status `"confirmed"`.
+
+A caller that knows which arguments each analyzer was called with passes
+`groups=[(hypotheses, {analyzer: arguments})]` (the judge route does:
+`holdout_groups`, from the arguments recorded when each hypothesis was tested).
+Each distinct (analyzer, arguments) pair is run once, M2 runs once per group and
+each group's hypotheses are tested on their own report; the correction is one
+family over all groups. `c-1.m4.json` holds every hypothesis's result with
+`evidence["analyzer_params"]`; `c-1.m2.json` holds the first group's M2 report,
+and the run log (`M2/log.json`, cycle -1) every group's. A call without `groups`
+is the same pass with one group, its analyzers run as the probe agent last ran
+them.
+
+M2 tests its highest-ranked signals up to a cap, so a report over more analyzers
+can leave out a signal an earlier one tested. The held-out M2 is therefore given
+the signals the hypotheses name as required
+(`StatsAnalysisAgent.analyze(required_signals=...)`: tested whatever their rank,
+and kept whatever tools the judge selects), and on the judge route the analyzers
+to re-run are read from the report each hypothesis was tested on
+(`RunState.tested_on`). If a hypothesis tested on a measured signal before still
+has no result for it on the held-out split, the judge route lists it under
+`unmeasured` too.
 
 A hypothesis is `SUPPORTED` only when both the statistical test and the
 protocol-consistency check hold — this is the gate `HypothesisTester.

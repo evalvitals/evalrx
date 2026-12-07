@@ -213,17 +213,41 @@ def _usage_cost(model, before: "dict | None") -> dict:
     return {"api_usage": usage, "usd": usd(model_id, usage)}
 
 
-def _sampling_analyzer_overrides(resolved: Resolved, args) -> dict:
-    gen = _sampling_kwargs(resolved, args)
-    if gen is None:
-        return {}
-    from evalrx.analyzers.uncertainty.coverage_gap import CoverageVerificationGap
-    from evalrx.analyzers.uncertainty.self_consistency import SelfConsistencyAnalyzer
+#: M1 analyzers that grade an answer themselves, by the argument their grader goes in:
+#: ``score_fn(case, answer)`` and ``grader(prediction, case)``. Built with constructor
+#: defaults they fall back to a looser reading of ``case.expected`` than the task's
+#: scorer (a gold that appears anywhere in the output counts), so their "correct" was
+#: not the label's "correct": on 1,000 CharXiv baseline outputs the two disagreed on 56,
+#: and the judge read the difference as unstable labels (tml-d24-varloop, 2026-12-02).
+_SCORE_FN_M1 = ("loop_contrast", "prompt_contrast", "modality_ablation")
+_GRADER_M1 = ("coverage_verification_gap", "self_repair", "cot_faithfulness",
+              "knowledge_reasoning_split", "step_rollout_value")
 
-    return {
-        "self_consistency": SelfConsistencyAnalyzer(gen_kwargs=dict(gen)),
-        "coverage_verification_gap": CoverageVerificationGap(gen_kwargs=dict(gen)),
-    }
+
+def _task_grader(prediction: Any, case: Any) -> bool:
+    """:func:`~evalrx.benchmark.tasks.score_case` in the ``(prediction, case)`` order of a ``grader``."""
+    return T.score_case(case, prediction)
+
+
+def _m1_analyzer_overrides(resolved: Resolved, args, task: T.Task) -> dict:
+    """The analyzers M1 must not build with constructor defaults.
+
+    Every analyzer that grades an answer gets the task's scorer, as the triage route
+    gives it (``_run_triage``), and on a reason-first task ``modality_ablation``
+    compares the answers the outputs commit to; the re-sampling ones get the sampling
+    settings where the backend takes them per call (see ``_SAMPLED_M1``).
+    """
+    from evalrx.core.registry import registry
+
+    gen = _sampling_kwargs(resolved, args)
+    kwargs: dict[str, dict[str, Any]] = {name: {"score_fn": T.score_case} for name in _SCORE_FN_M1}
+    kwargs.update({name: {"grader": _task_grader} for name in _GRADER_M1})
+    if task.reason_first:
+        kwargs["modality_ablation"]["answer_fn"] = T.answer_key
+    if gen is not None:
+        for name in _SAMPLED_M1:
+            kwargs.setdefault(name, {})["gen_kwargs"] = dict(gen)
+    return {name: registry.analyzers.get(name)(**given) for name, given in kwargs.items()}
 
 
 def load_weights(model, resolved: Resolved, args, task: T.Task):
@@ -477,11 +501,116 @@ def _arch_state(model, spec) -> dict[str, Any]:
     model identity: ``{"loop_passes": n}`` on a looped spec (read off the live config, so the
     checkpoint's own count is recorded as well as a ``--loop-passes`` one; ``None`` where the
     backend cannot tell), ``{}`` on every other spec, so earlier identities hold."""
-    if spec.loop is None:
-        return {}
+    return {} if spec.loop is None else {"loop_passes": _loop_passes(model)}
+
+
+def _loop_passes(model) -> "int | None":
+    """The pass count the loaded model runs its looped block with; ``None`` where the backend cannot tell."""
     model = getattr(model, "inner_model", model)   # a deployed pipeline (--baseline-spec) wraps the model
     read = getattr(model, "loop_passes", None)
-    return {"loop_passes": read() if callable(read) else None}
+    return read() if callable(read) else None
+
+
+def _arch_facts(model, spec) -> dict[str, Any]:
+    """What is particular about the loaded model's architecture, as plain data: ``"loop"`` for a
+    looped spec (the pass count of this run, the counts the checkpoint offers and, on a local
+    model, the block's first and last layer, the stack's layer count and the layer executions of
+    one forward) and ``"routing"`` for a mixture-of-experts spec (on a local model: how many
+    layers have a router, the experts per layer and how many a token is sent to). ``{}`` on a
+    plain dense decoder. Counts are read off the live module; one the module does not state is
+    left out, never guessed."""
+    model = getattr(model, "inner_model", model)   # a deployed pipeline (--baseline-spec) wraps the model
+    looped, routed = spec.loop is not None, bool(getattr(spec, "is_moe", False))
+    if not (looped or routed):
+        return {}
+    stack = None
+    if getattr(model, "_hf", True) is not None:
+        try:
+            from evalrx.analyzers._internals.access import decoder_stack, torch_module
+
+            stack = decoder_stack(torch_module(model))
+        except Exception:  # noqa: BLE001 - a served model, or a stack nothing here can find
+            stack = None
+    facts: dict[str, Any] = {}
+    if looped:
+        loop: dict[str, Any] = {"passes": _loop_passes(model), "choices": list(spec.loop.choices)}
+        if stack is not None and stack.plan.looped:
+            plan = stack.plan
+            loop.update(first_layer=plan.loop_start, last_layer=plan.loop_end - 1, n_layers=plan.n_layers,
+                        n_steps=plan.n_steps)
+        facts["loop"] = loop
+    if routed:
+        routing: dict[str, Any] = {}
+        if stack is not None:
+            from evalrx.analyzers._internals.routing import DEFAULT_ROUTER_PATH, module_at
+
+            path = getattr(getattr(spec, "module_paths", None), "router", None) or DEFAULT_ROUTER_PATH
+            routers = [module_at(layer, path) for layer in stack.layers]
+            found = [r for r in routers if r is not None]
+            if found:
+                routing = {"router_layers": len(found), "n_layers": len(routers)}
+                for key, names in (("n_experts", ("num_experts", "n_experts", "out_features")),
+                                   ("top_k", ("top_k", "num_experts_per_tok"))):
+                    values = {next((int(v) for v in (getattr(r, n, None) for n in names)
+                                    if isinstance(v, int) and v > 0), None) for r in found}
+                    if len(values) == 1 and None not in values:   # one count for every router, stated by it
+                        routing[key] = values.pop()
+        facts["routing"] = routing
+    return facts
+
+
+def _arch_note(facts: dict[str, Any]) -> str:
+    """:func:`_arch_facts` as the sentences a run's protocol carries (``""`` for no facts), so
+    whoever reads the protocol, the judge first, knows the model loops over a block or routes its
+    tokens to experts: the probes for those mechanisms are listed for such a model, and nothing
+    else in the protocol says why."""
+    parts: list[str] = []
+    loop = facts.get("loop")
+    if loop is not None:
+        passes, choices = loop.get("passes"), loop["choices"]
+        runs = f"runs {passes} time{'s' if passes != 1 else ''} per token in this run" if passes else \
+            "runs several times per token"
+        if "first_layer" in loop:
+            block = (f"layers {loop['first_layer']} to {loop['last_layer']} (counted from 0) of its "
+                     f"{loop['n_layers']} decoder layers form one block that {runs} "
+                     f"({loop['n_steps']} layer executions per forward)")
+        else:
+            block = f"one block of its decoder layers {runs}"
+        offered = (f"the checkpoint can run the block {_listed(choices)} times" if len(choices) > 1
+                   else "the number of passes is fixed")
+        parts.append(f"The model is a looped transformer: {block}; {offered}.")
+    routing = facts.get("routing")
+    if routing is not None:
+        if "router_layers" in routing:
+            where = ("each of its" if routing["router_layers"] == routing["n_layers"]
+                     else f"{routing['router_layers']} of its") + f" {routing['n_layers']} decoder layers"
+            experts = (f"{routing['top_k']} of {routing['n_experts']} experts"
+                       if "top_k" in routing and "n_experts" in routing else "a few of the layer's experts")
+            parts.append(f"The model is a mixture-of-experts model: in {where} a router sends every token "
+                         f"to {experts}.")
+        else:
+            parts.append("The model is a mixture-of-experts model: its layers send every token to a few "
+                         "experts chosen by a router.")
+    return " ".join(parts)
+
+
+def _listed(values: list) -> str:
+    """``1, 2 or 3`` for ``[1, 2, 3]``."""
+    words = [str(v) for v in values]
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " or " + words[-1]
+
+
+def with_architecture(protocol, model, spec):
+    """*protocol* with the loaded model's architecture facts: the sentences of :func:`_arch_note`
+    after its description and the facts under ``metadata["architecture"]``. Unchanged for a plain
+    dense decoder."""
+    facts = _arch_facts(model, spec)
+    if not facts:
+        return protocol
+    from dataclasses import replace
+
+    return replace(protocol, description=f"{protocol.description} {_arch_note(facts)}",
+                   metadata={**protocol.metadata, "architecture": facts})
 
 
 def label_samples(task: T.Task, args) -> int:
@@ -590,6 +719,32 @@ def _is_agentic(args) -> bool:
     return getattr(args, "diagnosis_mode", "agentic") == "agentic"
 
 
+def _confirm_hypotheses(args) -> bool:
+    """Whether the judge-driven run ends with a held-out M4 pass (``--confirm-hypotheses``).
+
+    Unset, it is on exactly when the run stops after M1..M4 (``--skip-fix``) and has
+    a CONFIRM split: nothing else reads CONFIRM then, and without the pass every
+    verdict is from the cases the hypotheses were mined on. A run that repairs keeps
+    CONFIRM for the frozen candidate, so the pass cannot be asked for there (the
+    judge-driven route takes no ``--held-out`` validation set to run it on instead).
+    """
+    asked = getattr(args, "confirm_hypotheses", None)
+    has_confirm = float(getattr(args, "confirm_split", 0.0) or 0.0) > 0
+    if asked is None:
+        return _is_agentic(args) and bool(args.skip_fix) and has_confirm
+    if not asked:
+        return False
+    if not _is_agentic(args):
+        raise SystemExit("--confirm-hypotheses is the judge-driven route's held-out pass; with "
+                         "--diagnosis-mode fixed use --held-out")
+    if not args.skip_fix:
+        raise SystemExit("--confirm-hypotheses reads CONFIRM, which a repairing run reserves for the "
+                         "frozen candidate: add --skip-fix")
+    if not has_confirm:
+        raise SystemExit("--confirm-hypotheses needs CONFIRM cases: set --confirm-split above 0")
+    return True
+
+
 def _probe_agent(args, task: T.Task, resolved: Resolved, model, judge, coder_cfg, config: dict[str, Any]):
     """The M1 agent; records its worker count and selection mode in ``config``."""
     from evalrx.eval_agent import ProbeAgent, StrategyProbe
@@ -600,7 +755,7 @@ def _probe_agent(args, task: T.Task, resolved: Resolved, model, judge, coder_cfg
 
         if Capability.LOGPROBS in model.capabilities and "logprob_entropy" not in pinned:
             pinned.append("logprob_entropy")
-    overrides = _sampling_analyzer_overrides(resolved, args)
+    overrides = _m1_analyzer_overrides(resolved, args, task)
     agentic = _is_agentic(args)
     m1_codegen = agentic and args.allow_codegen
     config["m1_codegen"] = bool(m1_codegen)
@@ -947,7 +1102,7 @@ def run(args, task: T.Task, resolved: Resolved) -> int:
         judge, coder_provider, coder_model, coder_extra = build_judge(args)
 
     model, gen_kwargs, spec = _load_target(resolved, args, task, run_dir)
-    protocol = task.protocol(label)
+    protocol = with_architecture(task.protocol(label), model, spec)
     raw_model = model
     model, deployed_spec = _deploy_baseline_spec(model, getattr(args, "baseline_spec", ""))
 
@@ -1044,11 +1199,14 @@ def run(args, task: T.Task, resolved: Resolved) -> int:
     coder_cfg = CliAgentConfig(provider=coder_provider, model=coder_model, timeout_sec=900,
                                extra_args=coder_extra)
     policy = None
+    confirm_hypotheses = _confirm_hypotheses(args)
+    ctx.config["confirm_hypotheses"] = confirm_hypotheses
     if _is_agentic(args):
         from evalrx.eval_agent.loop.judge import JudgePolicy
 
         policy = JudgePolicy(judge, max_actions=args.max_actions,
-                             registry_factory=_benchmark_agentic_registry)
+                             registry_factory=_benchmark_agentic_registry,
+                             confirm_on_holdout=confirm_hypotheses)
     loop = VLDiagnoseLoop(
         policy=policy,
         diagnosis_retries=1,
@@ -1086,13 +1244,19 @@ def run(args, task: T.Task, resolved: Resolved) -> int:
         "observed": str(c.observed), "label": c.label.value,
     } for c in cases]
     ctx.write_diagnose_report(report, cases, discovery=discovery_rows)
+    unmeasured = dict((getattr(report, "m4_holdout_detail", None) or {}).get("unmeasured") or {})
     print(f"Diagnosis: stopped_by={report.stopped_by}, cycles={report.cycles}, "
-          f"verified={len(report.verified_hypotheses)}")
+          f"verified={len(report.verified_hypotheses)}"
+          + (f", held-out M4 pass: {report.m4_holdout}" if report.m4_holdout else "")
+          + (f" ({len(unmeasured)} hypothesis(es) not measured there)" if unmeasured else ""))
     summary: dict[str, Any] = {
         "model": args.model, "spec": spec.key, "dataset": task.name, "modality": task.modality,
         "backend": resolved.backend, "n_cases": len(cases), "baseline_accuracy": round(accuracy, 4),
         "cycles": report.cycles, "stopped_by": str(report.stopped_by),
         "n_verified": len(report.verified_hypotheses), "fix": None,
+        "m4_holdout": report.m4_holdout,
+        "m4_holdout_unmeasured": unmeasured,
+        "n_contested": sum(1 for tr in report.all_test_results if getattr(tr, "contested", False)),
         "diagnosis_status": "error" if report.stopped_by == "diagnosis_error" else "completed",
     }
     fix_tier = effective_fix_tier(resolved.backend, args.fix_tier)

@@ -6,6 +6,227 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed — The held-out M4 pass keeps one record of what it could not measure
+
+- `m4_holdout_detail["unmeasured"]` maps a hypothesis id to the reason its signal has
+  no held-out result (`"expert_knockout gave no result (not run: the 3600s M1 time
+  budget was spent)"`, or `"<signal> has no result on the held-out cases"`), and the
+  pass is `"partial"` exactly when it is not empty. It replaces the per-analyzer
+  `not_rerun`, the per-result `evidence["not_rerun"]` and the id-to-signal form of
+  `unmeasured`; `summary.json` has `m4_holdout_unmeasured` and no longer
+  `m4_holdout_not_rerun`. An analyzer that gave no result and that no hypothesis's
+  test reads no longer makes the pass `"partial"`.
+- `StatsAnalysisAgent.analyze(required_signals=...)` (`plan_stats_input(required=...)`):
+  per-case signals that are tested whatever their rank under `max_signal_tools` and
+  whatever tools the judge selects. The held-out pass passes the signals its
+  hypotheses name, in place of raising the agent's cap for the call. A hypothesis
+  with no `test_signal` (routed on its design text) is under the cap, as on the
+  explore split.
+- `benchmark/runner.py`: `_arch_state` and `_arch_facts` read the pass count through
+  one helper, and the routers are found with `_internals.routing.module_at` (was
+  `_resolve`).
+- The held-out tests share `tests/test_eval_agent/holdout_support.py`.
+
+### Fixed — The held-out M4 pass re-measures a signal a later M2 report left out
+
+In a judge-driven run on TML-d24-varloop / CharXiv (tag `m14f`) the first M2 report,
+over `loop_contrast` and `pass_lens`, tested `pass_lens.pl_top1_flip_rate`, and a
+hypothesis was supported on it. The second report, over four analyzers, left that
+signal out: M2 tests its highest-ranked signals up to a cap (16 in a benchmark run).
+The held-out pass read the analyzers to re-run from the run's last report, so it did
+not re-run `pass_lens`; the hypothesis came back `test_signal_unmet`, and the pass
+was reported `"confirmed"` with nothing missing.
+
+- The judge's tools record the M2 report each hypothesis was proposed from or tested
+  on (`RunState.tested_on`), and `holdout_groups` asks that report which analyzers
+  the hypothesis's test read; the run's last report is asked only when that one names
+  none.
+- The M2 of the held-out pass always tests the signals the hypotheses name
+  (`required_signals`, first entry above). The correction family is unchanged (the
+  results the hypotheses' tests read).
+- A hypothesis tested on a measured signal on the explore split that has no result
+  for it on the held-out split makes the pass `"partial"`:
+  `m4_holdout_detail["unmeasured"]` and `summary.json` `m4_holdout_unmeasured` map
+  the hypothesis id to the reason.
+
+Replaying `m14f`'s logs, the held-out pass now names `pass_lens`, `causal_trace` and
+`loop_contrast` (before: `causal_trace` and `loop_contrast`).
+
+`Stages.test_on_holdout` is one implementation for both ways of calling it: a call
+without `groups` (the fixed route, `run_confirm`) is one group whose analyzers run as
+the probe agent last ran them. Those callers' held-out M2 therefore also tests the
+signals the hypotheses name; their results and `m4_holdout_detail` are otherwise
+as before (`runs` and `evidence["analyzer_params"]` are set only when the caller gave
+the arguments). `Stages.analyze` no longer takes `family_of`, `Stages.test_hypotheses`
+no longer takes `not_rerun`, and `correct_over_designated(tester, parts)` takes
+`[(hypotheses, report)]`.
+
+### Changed — The held-out M4 pass runs an analyzer once for each set of arguments a hypothesis read
+
+In a judge-driven run on TML-d24-varloop / CharXiv the judge called `pass_lens` with
+`target="prediction"`, tested a hypothesis on it, then called it with `target="gold"`
+and tested two more. The held-out pass re-ran `pass_lens` once, with the arguments of
+the last call. The first hypothesis's signal happened not to depend on the target; had
+it, the hypothesis would have been tested on a measurement it was not stated about,
+under the same signal name.
+
+The judge's tools now record the arguments each analyzer was called with and, per
+hypothesis, the arguments behind the M2 report it was tested on
+(`RunState.probe_params` / `stats_params` / `tested_on`). `holdout_groups`
+puts hypotheses that need an analyzer under different arguments into different groups,
+and `Stages.test_on_holdout(..., groups=...)` runs each distinct (analyzer, arguments)
+pair once, runs M2 once per group and tests each group's hypotheses on their own
+report. An analyzer the groups share is not repeated. The multiplicity correction is
+still one family, the results the hypotheses' tests read, over all groups
+(`correct_over_designated`). Each held-out result carries
+`evidence["analyzer_params"]`, and `m4_holdout_detail["runs"]` lists the runs. A run
+in which no analyzer was called twice differently has one group and one pass, as
+before; its analyzers now get the recorded arguments explicitly, where the pass used
+to replay those of each analyzer's last call. A run that did not answer leaves only
+its own hypotheses unmeasured (`partial`, with the arguments in the reason).
+
+One M2 report per group goes to the run log (`M2/log.json`, cycle -1); the contract
+payload `c-1.m2.json` holds the first group's, `c-1.m4.json` every hypothesis's result.
+The fixed order and `run_confirm` pass no groups and are unchanged.
+
+### Changed — Target-model calls are written to `M1/log.json` on a timer, not one write per call
+
+`RunLogger.log_model_call` rewrote the whole `M1/log.json` for every call. An analyzer
+makes thousands of calls and the document grows with each, so a probe took longer the
+later it ran: on TML-d24-varloop / CharXiv a 256-case `pass_lens` took 1594 s as the
+first probe of a run and 4851 s in the held-out pass of the same run, with about the
+same time in the model (973 s and 1116 s). By then the document was 120 MB and one
+write of it took about 2 s. The held-out pass ran out of its time budget on this in
+both full runs, before it reached its second analyzer.
+
+A model call is now written at most every 30 s (`MODEL_CALL_FLUSH_SEC`;
+`RunLogger(model_call_flush_sec=...)`, `0` restores one write per call), and further
+apart when a write itself takes more than 3 s, so that about a tenth of the time at
+most goes into writing. The calls are in memory at once and reach the disk with the
+next write of the document: the timer, any other M1 event (the probe entry that closes
+an analyzers' run), `close()`, or interpreter exit for a run that ends on an exception.
+Every other event is written when it is logged, as before. Replaying the 8728 model
+calls of that run through the logger gives 231 writes of the document, 152 s in all.
+What changes for a reader:
+a process that is killed loses the model calls of its last interval, and a viewer that
+follows a running probe sees its calls up to that much later.
+
+### Changed — The held-out M4 pass corrects over the signals the hypotheses name, and reports `partial` when an analyzer gave no result
+
+Two things the judge-driven runs on TML-d24-varloop showed about the held-out pass
+(`Stages.test_on_holdout`, both the fixed order and `JudgePolicy(confirm_on_holdout=True)`).
+
+- **Correction family.** M2 corrects over every result it computes, so on the held-out
+  split the family was every signal of the re-run analyzers: on babyvision_choice, 21
+  results for 8 hypotheses that named 6 of them. The hypotheses are fixed before that
+  split is touched and each names what decides it, so the pass now corrects over the
+  results their tests read (`correct_over_designated`,
+  `HypothesisTester.designated_results`). `corrected_rejections` of the held-out M2 report
+  describes that family (`family: "designated"`, `n_tested`, `n_results`) and keeps the
+  all-results correction under `all_results`; a result outside the family keeps its
+  all-results verdict. On the split the hypotheses are mined from, the correction is over
+  every result as before. A hypothesis without `test_signal` is routed on its test text, and
+  the results that routing reaches are its share of the family.
+- **`partial`.** On charxiv_rq the pass ran out of time before `expert_knockout`; four
+  hypotheses had no value for their signal on the held-out cases and the run reported
+  `m4_holdout: "confirmed"`. The status is now `"partial"` when a pinned analyzer gave no
+  result there (out of time, failed, or filtered). `AutoDiagnoseReport.m4_holdout_detail`
+  holds the analyzers pinned, the ones without a result with the reason (`not_rerun`) and
+  the size of the family; `summary.json` gains `m4_holdout_not_rerun`, the diagnose report
+  in `run.json` gains `m4_holdout` and `m4_holdout_detail`, and the verdict of a hypothesis
+  left without its signal says so (`evidence["not_rerun"]`): unmeasured on the held-out
+  cases, not unreplicated. (These three records are one now, `unmeasured` by hypothesis:
+  first entry above.)
+
+### Changed — M4 judges on the one signal a hypothesis names, the critic's ruling counts, and a `--skip-fix` run ends on held-out cases
+
+A judge-driven M1..M4 run on TML-d24-varloop / CharXiv closed as resolved with three
+supported hypotheses; read against its own logs, one verdict rested on a word, the M3
+critic had rejected all three supported claims as confounded, and every test was on the
+cases the hypotheses were mined from.
+
+- **`test_signal`.** M4 routed on every identifier in a hypothesis's test text and took
+  the largest effect among the results, so a signal cited as a subgroup filter decided a
+  hypothesis about another one; a test text with no identifier was matched by single
+  words, and "Next cycle, ..." routed a self-correction hypothesis to
+  `expert_knockout.ek_next_text`, which refuted it. M3 now gives each hypothesis a
+  `test_signal`: the one measured signal or strategy contrast that decides it, or
+  `"none"`. `HypothesisTester` judges on that entry alone (`routed_by="test_signal"`),
+  records `"none"` as not testable this cycle (`"no_test_signal"`) and a name without a
+  result as unmet (`"test_signal_unmet"`); a name without a result is sent back to the
+  judge once. `Hypothesis.test_signal` is `None` when not stated (a judge that leaves the
+  field out, a stored hypothesis), and such a hypothesis is routed on its test text as
+  before, single-word matching included. The direction a verdict prints is the registered
+  `expected_association`, where it used to be re-read from the text and could contradict
+  the verdict beside it.
+- **Contested.** M4 tests whether the named signal differs between failing and passing
+  cases; whether that shows the claimed mechanism is what the M3 critic rules on, and M4
+  ignored the ruling. `HypothesisTestResult.contested` is true for a supported result
+  whose hypothesis the critic rejected. Its status and statistics are unchanged; it is
+  left out of `best_hypotheses` and `stopping_criteria_met`, so `resolved` and
+  `verified_hypotheses` no longer count it, the judge's board marks it with the critic's
+  reason, and `stop(resolved=true)` on it alone is refused. It stays a lead for M5 and the
+  fix stage.
+- **Held-out pass.** `JudgePolicy(confirm_on_holdout=True)` adds one M4 pass after the
+  judge stops (`Stages.test_on_holdout`, until now used by the fixed order only): the
+  analyzers the hypotheses' tests read are run on the confirm split with the arguments the
+  judge called them with, and every hypothesis is tested once more. Those verdicts become
+  the report's; the explore ones are kept in `AutoDiagnoseReport.explore_test_results` and
+  as `explore_status` in each result's evidence. The benchmark runner turns it on with
+  `--skip-fix`, where nothing else reads CONFIRM (`--confirm-hypotheses` /
+  `--no-confirm-hypotheses`; `summary.json` gains `m4_holdout` and `n_contested`). A run
+  that repairs is unchanged: CONFIRM stays unread until the frozen candidate.
+
+### Fixed — M1 analyzers grade with the task's scorer on the judge route
+
+The analyzers that grade an answer themselves (`loop_contrast`, `prompt_contrast`,
+`modality_ablation` through `score_fn`; `coverage_verification_gap`, `self_repair`,
+`cot_faithfulness`, `knowledge_reasoning_split`, `step_rollout_value` through `grader`)
+were built with constructor defaults on the judge route, and their default reading of
+`case.expected` is looser than the scorer that sets the PASS / FAIL labels: a gold that
+appears anywhere in the output counts (gold `E2`, output `E1, E2`). On the 1,000 CharXiv
+baseline outputs of TML-d24-varloop the two disagreed on 56 (52 FAIL outputs read as
+correct, 4 PASS outputs as wrong); `loop_contrast` then reported 66 of 120 cases correct
+at the run's own pass count where the labels said 60, and the judge took the difference
+for unstable labels. The triage route already passed the task's scorer to the three
+`score_fn` analyzers.
+
+`runner._m1_analyzer_overrides` now builds all eight with `tasks.score_case` (and
+`modality_ablation` with `tasks.answer_key` on a reason-first task, as the triage route
+does), on every backend and for the pinned and the judge selection alike; the re-sampling
+analyzers keep their sampling settings beside it. A test fails when a registered analyzer
+with a `score_fn` / `grader` it can be built without is missing from the two tables.
+
+### Added — the judge-driven diagnosis sees a looped or routed model's own probes
+
+A first judge-driven run on a looped mixture-of-experts model (TML-d24-varloop, CharXiv)
+went through M1 to M4 without one loop or routing probe: the judge was never shown them
+and was never told what the model is. Three changes, none of which alters a run on a
+plain dense model.
+
+- **Ranking.** `StrategyProbe.select` ranked by the batch's modalities and left every
+  other compatible analyzer to an alphabetical tail, so `loop_contrast`, `pass_lens`,
+  `pass_patching`, `router_usage`, `expert_knockout` and `routing_patching` sat past the
+  12 probes `list_probes` shows. `_ARCH_PRIORITY` lists them per capability
+  (`LOOP_PASSES`, `ROUTING`) and `select` alternates them with the modality ranking from
+  the second place on, one of each capability in turn; a pinned list
+  (`priority_override`) is not widened. New failure-mode tags route M3 hypotheses to
+  them: `unsettled_iteration`, `over_iteration`, `expert_misrouting`,
+  `expert_dependence`, `media_misrouting` (listed in the M3 prompt).
+- **Protocol.** `runner.with_architecture` appends what the loaded model is to the
+  protocol's description and puts the same facts under `metadata["architecture"]`: the
+  looped block's layers, the pass count of the run and the counts offered, the layer
+  executions of one forward, the routers' layers, experts and top-k. Counts are read off
+  the live module; a served model gets what its spec says.
+- **Availability.** The catalog listed a probe as runnable when the model had its
+  capabilities. The Inkling 2 loop specs have attention maps and no editable attention,
+  so `attention_knockout`, `attention_sensitivity`, `attention_temperature` and
+  `generic_attention` were listed, chosen, and refused at their first case. The model
+  side of the triage's `gate` is now `triage.executor.model_gap`, and
+  `probing.pre_run_gap` asks it for `availability`, the router's listing and the probe
+  agent's own selection (`_offerable`). It refuses on what it finds in the model's
+  modules, so a scripted or served model's listing is unchanged.
+
 ### Added — triage layers for `expert_knockout` and `routing_patching` (`rules-7`)
 
 The two analyzers that rewrite a mixture-of-experts model's routing were run by hand so
