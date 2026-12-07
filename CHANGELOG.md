@@ -17,22 +17,28 @@ not re-run `pass_lens`; the hypothesis came back `test_signal_unmet`, and the pa
 was reported `"confirmed"` with nothing missing.
 
 - The judge's tools record the M2 report each hypothesis was proposed from or tested
-  on (`RunState.hypothesis_reports`), and `holdout_groups` asks that report which
-  analyzers the hypothesis's test read; the run's last report is asked only when that
-  one names none.
-- `designated_analyzers`: a named signal (`analyzer.signal`) with no result in the
-  report still names its analyzer when that analyzer ran.
-- The M2 of a `groups=` held-out pass tests every signal of the group's analyzers.
-  The cap is put back afterwards, and the correction family is unchanged (the results
-  the hypotheses' tests read).
+  on (`RunState.tested_on`), and `holdout_groups` asks that report which analyzers
+  the hypothesis's test read; the run's last report is asked only when that one names
+  none.
+- The M2 of the held-out pass tests every signal of its analyzers. The cap is put
+  back afterwards, and the correction family is unchanged (the results the
+  hypotheses' tests read).
 - A hypothesis tested on a measured signal on the explore split that has no result
   for it on the held-out split makes the pass `"partial"`:
   `m4_holdout_detail["unmeasured"]` and `summary.json` `m4_holdout_unmeasured` map
   the hypothesis id to the signal.
 
 Replaying `m14f`'s logs, the held-out pass now names `pass_lens`, `causal_trace` and
-`loop_contrast` (before: `causal_trace` and `loop_contrast`). The fixed route and
-`run_confirm` pass no groups and are unchanged.
+`loop_contrast` (before: `causal_trace` and `loop_contrast`).
+
+`Stages.test_on_holdout` is one implementation for both ways of calling it: a call
+without `groups` (the fixed route, `run_confirm`) is one group whose analyzers run as
+the probe agent last ran them. Those callers' held-out M2 therefore also tests every
+signal of the pinned analyzers; their results and `m4_holdout_detail` are otherwise
+as before (`runs` and `evidence["analyzer_params"]` are set only when the caller gave
+the arguments). `Stages.analyze` no longer takes `family_of`, `Stages.test_hypotheses`
+no longer takes `not_rerun`, and `correct_over_designated(tester, parts)` takes
+`[(hypotheses, report)]`.
 
 ### Changed — The held-out M4 pass runs an analyzer once for each set of arguments a hypothesis read
 
@@ -45,13 +51,13 @@ under the same signal name.
 
 The judge's tools now record the arguments each analyzer was called with and, per
 hypothesis, the arguments behind the M2 report it was tested on
-(`RunState.probe_params` / `stats_params` / `hypothesis_params`). `holdout_groups`
+(`RunState.probe_params` / `stats_params` / `tested_on`). `holdout_groups`
 puts hypotheses that need an analyzer under different arguments into different groups,
 and `Stages.test_on_holdout(..., groups=...)` runs each distinct (analyzer, arguments)
 pair once, runs M2 once per group and tests each group's hypotheses on their own
 report. An analyzer the groups share is not repeated. The multiplicity correction is
 still one family, the results the hypotheses' tests read, over all groups
-(`correct_over_designated_groups`). Each held-out result carries
+(`correct_over_designated`). Each held-out result carries
 `evidence["analyzer_params"]`, and `m4_holdout_detail["runs"]` lists the runs. A run
 in which no analyzer was called twice differently has one group and one pass, as
 before; its analyzers now get the recorded arguments explicitly, where the pass used

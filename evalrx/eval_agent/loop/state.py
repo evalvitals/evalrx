@@ -45,17 +45,15 @@ class RunState:
     judge: Any = None
     pending_hypotheses: list[Any] = field(default_factory=list)
     probe_results: dict[str, Any] = field(default_factory=dict)
-    #: The arguments each analyzer in ``probe_results`` was last called with; the
-    #: same for the results ``stats_report`` was computed from; and, per hypothesis
-    #: (by ``id()``), for the report it was proposed from or last tested on. The
-    #: held-out M4 pass runs an analyzer with the arguments its hypothesis read.
+    #: The arguments each analyzer in ``probe_results`` was last called with, and
+    #: the same for the results ``stats_report`` was computed from.
     probe_params: dict[str, dict[str, Any]] = field(default_factory=dict)
     stats_params: dict[str, dict[str, Any]] = field(default_factory=dict)
-    hypothesis_params: dict[int, dict[str, dict[str, Any]]] = field(default_factory=dict)
-    #: Per hypothesis (by ``id()``), the M2 report it was proposed from or last
-    #: tested on. A later report can leave its signal out (M2 tests a capped
-    #: number of signals), so the held-out pass asks this one what the test read.
-    hypothesis_reports: dict[int, Any] = field(default_factory=dict)
+    #: Per hypothesis (by ``id()``), what it was proposed from or last tested on:
+    #: ``(M2 report, the arguments its analyzers ran with)``. The held-out M4 pass
+    #: asks that report which analyzers the test read (a later report can leave the
+    #: signal out: M2 tests a capped number) and runs them with those arguments.
+    tested_on: dict[int, tuple[Any, dict[str, dict[str, Any]]]] = field(default_factory=dict)
     artifact_pngs: list[Any] = field(default_factory=list)
     failure_modes: Any = None
     probe_search_result: Any = None

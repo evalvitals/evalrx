@@ -443,8 +443,7 @@ def _propose_hypotheses(loop: Any, state: RunState) -> "Callable[[EvidenceBoard,
         state.all_hypotheses.extend(diag.hypotheses)
         state.pending_hypotheses = list(diag.hypotheses)
         for h in diag.hypotheses:                # the measurements these were stated about
-            state.hypothesis_params[id(h)] = state.stats_params
-            state.hypothesis_reports[id(h)] = state.stats_report
+            state.tested_on[id(h)] = (state.stats_report, state.stats_params)
         board.hypotheses = [
             {
                 "statement": h.statement,
@@ -489,8 +488,7 @@ def _test_hypothesis(loop: Any, state: RunState) -> "Callable[[EvidenceBoard, di
         )
         for tr in test_results:
             tr.hypothesis.status = tr.status
-            state.hypothesis_params[id(tr.hypothesis)] = state.stats_params
-            state.hypothesis_reports[id(tr.hypothesis)] = state.stats_report
+            state.tested_on[id(tr.hypothesis)] = (state.stats_report, state.stats_params)
         state.all_test_results.extend(test_results)
         state.pending_hypotheses = []
         board.hypotheses = [_board_entry(tr) for tr in state.all_test_results]

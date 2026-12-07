@@ -61,7 +61,7 @@ def test_the_family_is_the_results_the_hypotheses_name():
     assert not named.fdr_corrected                                   # 0.02 > 0.05 / 10
     assert tester.test([h], report, _batch())[0].status == HypothesisStatus.INCONCLUSIVE
 
-    corrected = correct_over_designated(tester, [h], report)
+    corrected = correct_over_designated(tester, [([h], report)])
     assert corrected is report.corrected_rejections
     assert corrected["family"] == "designated" and corrected["n_tested"] == 1 and corrected["n_results"] == 10
     assert corrected["rejected_result_keys"] == ["signal_label_assoc:pass_lens.pl_margin_p3"]
@@ -76,7 +76,7 @@ def test_the_family_is_the_results_the_hypotheses_name():
 
 def test_the_results_outside_the_family_keep_the_all_results_verdict():
     report = _report()
-    correct_over_designated(HypothesisTester(), [_hyp("pass_lens.pl_margin_p3")], report)
+    correct_over_designated(HypothesisTester(), [([_hyp("pass_lens.pl_margin_p3")], report)])
     assert all(r.correction_method == "BH" and not r.fdr_corrected for r in report.stats_results[1:])
 
 
@@ -85,7 +85,7 @@ def test_two_hypotheses_on_one_signal_count_once_and_each_named_signal_counts():
     hyps = [_hyp("pass_lens.pl_margin_p3"), _hyp("pass_lens.pl_margin_p3"), _hyp("pass_lens.other_0", "higher_on_failures")]
     assert [r.config["signal"] for r in tester.designated_results(hyps, report.stats_results)] == [
         "pass_lens.pl_margin_p3", "pass_lens.other_0"]
-    assert correct_over_designated(tester, hyps, report)["n_tested"] == 2
+    assert correct_over_designated(tester, [(hyps, report)])["n_tested"] == 2
     assert report.stats_results[0].fdr_corrected                     # 0.02 <= 0.05 * 1 / 2
 
 
@@ -93,13 +93,13 @@ def test_nothing_is_changed_when_no_hypothesis_names_a_measured_result():
     report = _report()
     before = report.corrected_rejections
     for hyps in ([_hyp("")], [_hyp("pass_patching.pp_restore")], []):
-        assert correct_over_designated(HypothesisTester(), hyps, report) is None
+        assert correct_over_designated(HypothesisTester(), [(hyps, report)]) is None
     assert report.corrected_rejections is before and "family" not in before
 
     class _Other:                                                    # a tester that cannot say what it reads
         pass
 
-    assert correct_over_designated(_Other(), [_hyp("pass_lens.pl_margin_p3")], report) is None
+    assert correct_over_designated(_Other(), [([_hyp("pass_lens.pl_margin_p3")], report)]) is None
 
 
 # ── the pass itself ─────────────────────────────────────────────────────────────────────

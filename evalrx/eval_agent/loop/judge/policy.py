@@ -204,8 +204,7 @@ class JudgePolicy:
         if target is None or not state.all_hypotheses:
             return None
         groups = holdout_groups(loop.hypothesis_tester, state.all_hypotheses, state.stats_report,
-                                state.probe_results, state.hypothesis_params, state.probe_params,
-                                state.hypothesis_reports)
+                                state.probe_results, state.tested_on, state.probe_params)
         names = list(dict.fromkeys(name for _members, settings in groups for name in settings))
         if not names:
             logger.info("JudgePolicy: no hypothesis names measured evidence; nothing to confirm on held-out cases")
@@ -255,33 +254,30 @@ def _routed_by(test_result: Any) -> str:
 
 def holdout_groups(
     tester: Any, hypotheses: "list[Any]", stats_report: Any, probe_results: "dict[str, Any]",
-    params_of: "dict[int, dict[str, dict[str, Any]]]", latest: "dict[str, dict[str, Any]]",
-    reports_of: "dict[int, Any] | None" = None,
+    tested_on: "dict[int, tuple[Any, dict[str, dict[str, Any]]]]", latest: "dict[str, dict[str, Any]]",
 ) -> "list[tuple[list[Any], dict[str, dict[str, Any]]]]":
     """*hypotheses* grouped by the arguments their analyzers were called with.
 
     Each group is ``(hypotheses, {analyzer: arguments})``: the analyzers those
     hypotheses' tests read (:func:`designated_analyzers`), with the arguments
-    in force when each hypothesis was tested (*params_of*, by ``id()``; *latest*
-    for one never recorded). A hypothesis joins the first group that does not
-    call one of its analyzers with other arguments, so a run in which no
-    analyzer was called twice differently has one group. A hypothesis that
-    names no measured signal goes where it fits first; it needs no run.
+    they ran with. Both are taken from what the hypothesis was tested on
+    (*tested_on*, by ``id()``: the M2 report and those arguments). M2 tests a
+    capped number of signals, and a later report over more analyzers can leave
+    an earlier hypothesis's signal out, so the run's last report (*stats_report*,
+    with the *latest* arguments) is asked only for a hypothesis with no record
+    or one whose own report names nothing.
 
-    What a hypothesis's test read is asked of the M2 report it was tested on
-    (*reports_of*, by ``id()``), and of *stats_report*, the run's last, only
-    when that one names nothing: M2 tests a capped number of signals, and a
-    later report over more analyzers can leave an earlier hypothesis's out.
+    A hypothesis joins the first group that does not call one of its analyzers
+    with other arguments, so a run in which no analyzer was called twice
+    differently has one group. A hypothesis that names no measured signal goes
+    where it fits first; it needs no run.
     """
     groups: list[tuple[list[Any], dict[str, dict[str, Any]]]] = []
     for hypothesis in hypotheses:
-        used = params_of.get(id(hypothesis))
-        if used is None:
-            used = latest
-        own = (reports_of or {}).get(id(hypothesis))
-        found = designated_analyzers(tester, [hypothesis], own, probe_results) if own is not None else []
-        if not found:
-            found = designated_analyzers(tester, [hypothesis], stats_report, probe_results)
+        report, used = tested_on.get(id(hypothesis)) or (stats_report, latest)
+        found = designated_analyzers(tester, [hypothesis], report, probe_results)
+        if not found and report is not stats_report:
+            found, used = designated_analyzers(tester, [hypothesis], stats_report, probe_results), latest
         wanted = {name: dict(used.get(name) or {}) for name in found}
         for members, settings in groups:
             if all(settings.get(name, params) == params for name, params in wanted.items()):
@@ -321,11 +317,4 @@ def designated_analyzers(tester: Any, hypotheses: "list[Any]", stats_report: Any
             for name in found:
                 if name in (probe_results or {}) and name not in names:
                     names.append(name)
-        if not relevant:
-            # the signal the hypothesis names, with no result in this report: its
-            # analyzer ran, and the held-out pass can measure what this report left out
-            named = str(getattr(hypothesis, "test_signal", "") or "")
-            name = named.split(".", 1)[0] if "." in named else ""
-            if name in (probe_results or {}) and name not in names:
-                names.append(name)
     return names

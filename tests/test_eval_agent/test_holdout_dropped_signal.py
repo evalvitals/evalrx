@@ -57,21 +57,21 @@ def test_what_a_test_read_is_asked_of_the_report_it_was_tested_on():
     params = {"pass_lens": _PRED, "causal_trace": _PRED, "loop_contrast": {}}
     ((members, settings),) = holdout_groups(
         HypothesisTester(), [flips, contrast, media], _LAST, _PROBES,
-        {id(h): params for h in (flips, contrast, media)}, params,
-        {id(flips): _FIRST, id(contrast): _FIRST, id(media): _LAST})
+        {id(flips): (_FIRST, params), id(contrast): (_FIRST, params), id(media): (_LAST, params)}, params)
     assert members == [flips, contrast, media]
     assert settings == {"pass_lens": _PRED, "loop_contrast": {}, "causal_trace": _PRED}
+    # what the pass did before: the run's last report names neither of the first two
+    assert designated_analyzers(HypothesisTester(), [flips, contrast, media], _LAST, _PROBES) == ["causal_trace"]
 
 
-def test_a_named_signal_with_no_result_still_names_the_analyzer_that_ran():
+def test_the_last_report_is_asked_for_a_hypothesis_its_own_report_says_nothing_about():
     tester = HypothesisTester()
-    assert designated_analyzers(tester, [_hyp("pass_lens.pl_top1_flip_rate")], _LAST, _PROBES) == ["pass_lens"]
-    # an analyzer that never ran has nothing to re-run
-    assert designated_analyzers(tester, [_hyp("pass_patching.pp_restore")], _LAST, _PROBES) == []
-    # a hypothesis with no record of its own report falls back to the run's last one
-    h = _hyp("causal_trace.ct_media_effect")
-    assert holdout_groups(tester, [h], _LAST, _PROBES, {}, {"causal_trace": _PRED}, {}) == [
-        ([h], {"causal_trace": _PRED})]
+    late = _hyp("causal_trace.ct_media_effect")       # named before causal_trace had run, never tested again
+    assert holdout_groups(tester, [late], _LAST, _PROBES, {id(late): (_FIRST, {"pass_lens": _PRED})},
+                          {"causal_trace": _PRED}) == [([late], {"causal_trace": _PRED})]
+    # and for one with no record at all
+    assert holdout_groups(tester, [late], _LAST, _PROBES, {}, {"causal_trace": _PRED}) == [
+        ([late], {"causal_trace": _PRED})]
 
 
 # ── the held-out M2 tests the named signal whatever its rank ────────────────────────────
@@ -113,10 +113,14 @@ def test_the_cap_alone_would_leave_the_named_signal_out():
 
 
 def test_the_held_out_pass_tests_every_signal_of_its_analyzers_and_puts_the_cap_back():
-    stages = _stages(1)
     h = _hyp("pass_lens.pl_top1_flip_rate")
-    (result,), status = stages.test_on_holdout([h], _batch(), [], {}, groups=[([h], {"pass_lens": _PRED})])
-    assert status == "confirmed" and result.status == HypothesisStatus.SUPPORTED
-    assert result.evidence["routed_by"] == "test_signal"
-    assert stages.stats_agent._max_signal_tools == 1
-    assert stages.last_holdout["family"]["n_tested"] == 1            # the named result, not every signal
+    # with the arguments named (the judge route) and with the analyzers pinned by name (the fixed one)
+    for names, groups in (([], [([h], {"pass_lens": _PRED})]), (["pass_lens"], None)):
+        stages = _stages(1)
+        (result,), status = stages.test_on_holdout([h], _batch(), names, {}, groups=groups)
+        assert status == "confirmed" and result.status == HypothesisStatus.SUPPORTED
+        assert result.evidence["routed_by"] == "test_signal"
+        assert stages.stats_agent._max_signal_tools == 1
+        assert stages.last_holdout["family"]["n_tested"] == 1        # the named result, not every signal
+        assert ("runs" in stages.last_holdout) == bool(groups)
+        assert ("analyzer_params" in result.evidence) == bool(groups)
