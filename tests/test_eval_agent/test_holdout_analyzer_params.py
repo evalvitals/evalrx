@@ -134,6 +134,7 @@ def test_each_hypothesis_keeps_the_arguments_its_evidence_was_measured_with(monk
     first, second = state.all_hypotheses
     assert state.hypothesis_params[id(first)] == {"pass_lens": _PRED, "mm_shap": {}}
     assert state.hypothesis_params[id(second)] == {"pass_lens": _GOLD, "mm_shap": {}}
+    assert state.hypothesis_reports[id(first)] is _STATS and state.hypothesis_reports[id(second)] is _STATS
     groups = holdout_groups(HypothesisTester(), state.all_hypotheses, state.stats_report, state.probe_results,
                             state.hypothesis_params, state.probe_params)
     assert [settings for _, settings in groups] == [{"pass_lens": _PRED}, {"pass_lens": _GOLD}]

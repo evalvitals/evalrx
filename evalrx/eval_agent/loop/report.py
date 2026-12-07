@@ -91,7 +91,10 @@ class AutoDiagnoseReport:
     #: on the explore split are kept in ``explore_test_results``);
     #: ``"partial"`` — it ran, and at least one pinned analyzer gave no result
     #: there (``m4_holdout_detail["not_rerun"]``): the hypotheses resting on it
-    #: are unmeasured on the held-out cases, not unreplicated;
+    #: are unmeasured on the held-out cases, not unreplicated; on the judge
+    #: route also when a hypothesis tested on a measured signal before has no
+    #: result for that signal there (``m4_holdout_detail["unmeasured"]``,
+    #: hypothesis id -> signal);
     #: ``"failed"`` — the confirm-split re-probe produced nothing, so no
     #: hypothesis could be verified (flagged loudly in the log);
     #: ``None`` — no confirm split / holdout disabled.

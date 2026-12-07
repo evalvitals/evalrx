@@ -52,6 +52,10 @@ class RunState:
     probe_params: dict[str, dict[str, Any]] = field(default_factory=dict)
     stats_params: dict[str, dict[str, Any]] = field(default_factory=dict)
     hypothesis_params: dict[int, dict[str, dict[str, Any]]] = field(default_factory=dict)
+    #: Per hypothesis (by ``id()``), the M2 report it was proposed from or last
+    #: tested on. A later report can leave its signal out (M2 tests a capped
+    #: number of signals), so the held-out pass asks this one what the test read.
+    hypothesis_reports: dict[int, Any] = field(default_factory=dict)
     artifact_pngs: list[Any] = field(default_factory=list)
     failure_modes: Any = None
     probe_search_result: Any = None

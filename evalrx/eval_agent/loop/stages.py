@@ -745,10 +745,21 @@ class Stages:
                 continue
             _t1 = time.monotonic()
             self.bridge_signals(probe_results, confirm)
-            report = self.stats_agent.analyze(
-                probe_results, model_name=repr(self.model), protocol=self.protocol,
-                data=confirm, extra_figures=[], confirmatory=True,
-            )
+            cap = getattr(self.stats_agent, "_max_signal_tools", None)
+            if cap is not None:
+                # M2 tests its highest-ranked signals up to a cap, and the ranking is
+                # made on these cases: a signal a hypothesis named can fall below it.
+                # Every signal of the group's analyzers is tested here; the family the
+                # correction runs over is the named results, so the others cost nothing.
+                self.stats_agent._max_signal_tools = max(int(cap), _n_signals(probe_results, confirm))
+            try:
+                report = self.stats_agent.analyze(
+                    probe_results, model_name=repr(self.model), protocol=self.protocol,
+                    data=confirm, extra_figures=[], confirmatory=True,
+                )
+            finally:
+                if cap is not None:
+                    self.stats_agent._max_signal_tools = cap
             _dt = time.monotonic() - _t1
             timings["m2"] = timings.get("m2", 0.0) + _dt
             if len(plan) > 1 and isinstance(getattr(report, "evidence_chain", None), list):
@@ -780,6 +791,17 @@ class Stages:
         timings["m4"] = timings.get("m4", 0.0) + _dt4
         self._record_tests(-1, results, confirm, _dt4, split_label="confirm_holdout")
         return results, ("partial" if not_rerun else "confirmed")
+
+
+def _n_signals(probe_results: "dict[str, Any]", data: Any) -> int:
+    """How many per-case signals M2 would see in *probe_results* (0 when that cannot be told)."""
+    try:
+        from evalrx.analysis.stats_tools import build_stats_input
+
+        return len(build_stats_input(probe_results, data).per_case)
+    except Exception as exc:  # the count only widens a cap; never sink the pass on it
+        logger.debug("held-out pass: could not count the signals to test: %s", exc)
+        return 0
 
 
 def _run_key(name: str, params: "dict[str, Any] | None") -> str:

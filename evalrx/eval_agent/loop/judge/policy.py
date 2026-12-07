@@ -204,12 +204,15 @@ class JudgePolicy:
         if target is None or not state.all_hypotheses:
             return None
         groups = holdout_groups(loop.hypothesis_tester, state.all_hypotheses, state.stats_report,
-                                state.probe_results, state.hypothesis_params, state.probe_params)
+                                state.probe_results, state.hypothesis_params, state.probe_params,
+                                state.hypothesis_reports)
         names = list(dict.fromkeys(name for _members, settings in groups for name in settings))
         if not names:
             logger.info("JudgePolicy: no hypothesis names measured evidence; nothing to confirm on held-out cases")
             return None
         explore_status = {id(tr.hypothesis): tr.status.value for tr in state.all_test_results}
+        measured = {id(tr.hypothesis) for tr in state.all_test_results
+                    if _routed_by(tr) not in ("", "no_test_signal", "test_signal_unmet")}
         agent = state.stages.probe_agent
         budget = getattr(agent, "time_budget_sec", 0.0)
         # one probe call runs a group's analyzers, where the judge spread them over
@@ -225,13 +228,35 @@ class JudgePolicy:
         for tr in results:
             if isinstance(getattr(tr, "evidence", None), dict):
                 tr.evidence["explore_status"] = explore_status.get(id(tr.hypothesis))
+        # a hypothesis tested on a measured signal before, with no result for that
+        # signal here: the pass is not complete, whichever step lost the signal
+        from evalrx.eval_agent.hypothesis import hypothesis_id
+
+        unmeasured = {
+            hypothesis_id(tr.hypothesis): str(getattr(tr.hypothesis, "test_signal", "") or "")
+            for tr in results
+            if _routed_by(tr) == "test_signal_unmet" and id(tr.hypothesis) in measured}
+        if unmeasured and isinstance(getattr(state.stages, "last_holdout", None), dict):
+            state.stages.last_holdout["unmeasured"] = unmeasured
+            if status == "confirmed":
+                status = "partial"
+            logger.warning(
+                "JudgePolicy: %d hypothesis(es) measured on the explore split have no result for "
+                "their signal on the held-out cases: %s", len(unmeasured),
+                "; ".join(f"{h}: {s}" for h, s in unmeasured.items()))
         state.all_test_results = list(results)
         return status
+
+
+def _routed_by(test_result: Any) -> str:
+    evidence = getattr(test_result, "evidence", None)
+    return str(evidence.get("routed_by") or "") if isinstance(evidence, dict) else ""
 
 
 def holdout_groups(
     tester: Any, hypotheses: "list[Any]", stats_report: Any, probe_results: "dict[str, Any]",
     params_of: "dict[int, dict[str, dict[str, Any]]]", latest: "dict[str, dict[str, Any]]",
+    reports_of: "dict[int, Any] | None" = None,
 ) -> "list[tuple[list[Any], dict[str, dict[str, Any]]]]":
     """*hypotheses* grouped by the arguments their analyzers were called with.
 
@@ -242,14 +267,22 @@ def holdout_groups(
     call one of its analyzers with other arguments, so a run in which no
     analyzer was called twice differently has one group. A hypothesis that
     names no measured signal goes where it fits first; it needs no run.
+
+    What a hypothesis's test read is asked of the M2 report it was tested on
+    (*reports_of*, by ``id()``), and of *stats_report*, the run's last, only
+    when that one names nothing: M2 tests a capped number of signals, and a
+    later report over more analyzers can leave an earlier hypothesis's out.
     """
     groups: list[tuple[list[Any], dict[str, dict[str, Any]]]] = []
     for hypothesis in hypotheses:
         used = params_of.get(id(hypothesis))
         if used is None:
             used = latest
-        wanted = {name: dict(used.get(name) or {})
-                  for name in designated_analyzers(tester, [hypothesis], stats_report, probe_results)}
+        own = (reports_of or {}).get(id(hypothesis))
+        found = designated_analyzers(tester, [hypothesis], own, probe_results) if own is not None else []
+        if not found:
+            found = designated_analyzers(tester, [hypothesis], stats_report, probe_results)
+        wanted = {name: dict(used.get(name) or {}) for name in found}
         for members, settings in groups:
             if all(settings.get(name, params) == params for name, params in wanted.items()):
                 members.append(hypothesis)
@@ -288,4 +321,11 @@ def designated_analyzers(tester: Any, hypotheses: "list[Any]", stats_report: Any
             for name in found:
                 if name in (probe_results or {}) and name not in names:
                     names.append(name)
+        if not relevant:
+            # the signal the hypothesis names, with no result in this report: its
+            # analyzer ran, and the held-out pass can measure what this report left out
+            named = str(getattr(hypothesis, "test_signal", "") or "")
+            name = named.split(".", 1)[0] if "." in named else ""
+            if name in (probe_results or {}) and name not in names:
+                names.append(name)
     return names

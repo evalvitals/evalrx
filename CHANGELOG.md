@@ -6,6 +6,34 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed — The held-out M4 pass re-measures a signal a later M2 report left out
+
+In a judge-driven run on TML-d24-varloop / CharXiv (tag `m14f`) the first M2 report,
+over `loop_contrast` and `pass_lens`, tested `pass_lens.pl_top1_flip_rate`, and a
+hypothesis was supported on it. The second report, over four analyzers, left that
+signal out: M2 tests its highest-ranked signals up to a cap (16 in a benchmark run).
+The held-out pass read the analyzers to re-run from the run's last report, so it did
+not re-run `pass_lens`; the hypothesis came back `test_signal_unmet`, and the pass
+was reported `"confirmed"` with nothing missing.
+
+- The judge's tools record the M2 report each hypothesis was proposed from or tested
+  on (`RunState.hypothesis_reports`), and `holdout_groups` asks that report which
+  analyzers the hypothesis's test read; the run's last report is asked only when that
+  one names none.
+- `designated_analyzers`: a named signal (`analyzer.signal`) with no result in the
+  report still names its analyzer when that analyzer ran.
+- The M2 of a `groups=` held-out pass tests every signal of the group's analyzers.
+  The cap is put back afterwards, and the correction family is unchanged (the results
+  the hypotheses' tests read).
+- A hypothesis tested on a measured signal on the explore split that has no result
+  for it on the held-out split makes the pass `"partial"`:
+  `m4_holdout_detail["unmeasured"]` and `summary.json` `m4_holdout_unmeasured` map
+  the hypothesis id to the signal.
+
+Replaying `m14f`'s logs, the held-out pass now names `pass_lens`, `causal_trace` and
+`loop_contrast` (before: `causal_trace` and `loop_contrast`). The fixed route and
+`run_confirm` pass no groups and are unchanged.
+
 ### Changed — The held-out M4 pass runs an analyzer once for each set of arguments a hypothesis read
 
 In a judge-driven run on TML-d24-varloop / CharXiv the judge called `pass_lens` with

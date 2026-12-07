@@ -404,6 +404,16 @@ family over all groups. `c-1.m4.json` holds every hypothesis's result with
 `evidence["analyzer_params"]`; `c-1.m2.json` holds the first group's M2 report,
 and the run log (`M2/log.json`, cycle -1) every group's.
 
+M2 tests its highest-ranked signals up to a cap, so a report over more analyzers
+can leave out a signal an earlier one tested. On the judge route the analyzers
+to re-run are therefore read from the report each hypothesis was tested on
+(`RunState.hypothesis_reports`), a named signal with no result still names its
+analyzer when that analyzer ran, and the M2 of a `groups=` pass tests every
+signal of the group's analyzers (the correction family stays the named
+results). If a hypothesis tested on a measured signal before still has no
+result for it on the held-out split, the status is `"partial"` and
+`m4_holdout_detail["unmeasured"]` maps its id to the signal.
+
 A hypothesis is `SUPPORTED` only when both the statistical test and the
 protocol-consistency check hold — this is the gate `HypothesisTester.
 stopping_criteria_met(results)` checks before the loop stops.

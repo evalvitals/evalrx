@@ -87,13 +87,14 @@ def _cases(n: int = 8) -> CaseBatch:
                                   label=Label.FAIL if i % 2 else Label.PASS) for i in range(n)])
 
 
-def _result(h: Hypothesis, status: HypothesisStatus) -> HypothesisTestResult:
+def _result(h: Hypothesis, status: HypothesisStatus, routed: str = "") -> HypothesisTestResult:
     return HypothesisTestResult(hypothesis=h, status=status, test_name="signal_label_assoc", effect_size=0.4,
-                                is_consistent_with_protocol=True, confidence=0.8, verdict="v", evidence={})
+                                is_consistent_with_protocol=True, confidence=0.8, verdict="v",
+                                evidence={"routed_by": routed} if routed else {})
 
 
 def _run(tmp_path, monkeypatch, *, confirm_on_holdout, held_out_status=HypothesisStatus.INCONCLUSIVE,
-         hypotheses=None, val_data=None, not_rerun=None):
+         hypotheses=None, val_data=None, not_rerun=None, routed=("", "")):
     """One judge-driven run whose only tool files a supported hypothesis; the held-out pass is recorded."""
     hypotheses = [_hyp("coverage_verification_gap.n_unique")] if hypotheses is None else hypotheses
     seen: dict = {}
@@ -101,7 +102,7 @@ def _run(tmp_path, monkeypatch, *, confirm_on_holdout, held_out_status=Hypothesi
     def registry(loop, state):
         def mine(board, params):
             state.all_hypotheses.extend(hypotheses)
-            state.all_test_results.extend(_result(h, HypothesisStatus.SUPPORTED) for h in hypotheses)
+            state.all_test_results.extend(_result(h, HypothesisStatus.SUPPORTED, routed[0]) for h in hypotheses)
             state.stats_report, state.probe_results = _stats(), _probes()
             seen["explore_ids"] = [c.id for c in state.data]
             return ToolOutcome(True, "mined")
@@ -116,7 +117,7 @@ def _run(tmp_path, monkeypatch, *, confirm_on_holdout, held_out_status=Hypothesi
         seen.update(names=list(names), target_ids=[c.id for c in target], n=len(hyps),
                     budget=self.probe_agent.time_budget_sec, groups=groups)
         self.last_holdout = {"analyzers": list(names), "not_rerun": dict(not_rerun or {}), "family": None}
-        return [_result(h, held_out_status) for h in hyps], ("partial" if not_rerun else "confirmed")
+        return [_result(h, held_out_status, routed[1]) for h in hyps], ("partial" if not_rerun else "confirmed")
 
     monkeypatch.setattr(Stages, "test_on_holdout", held_out)
     judge = _Judge([json.dumps({"tool": "test_hypothesis", "params": {}, "rationale": "r"}),
@@ -183,3 +184,23 @@ def test_a_pass_that_missed_an_analyzer_is_reported_partial_with_the_reason(tmp_
     assert report.m4_holdout == "partial" and report.m4_holdout_detail["not_rerun"] == missing
     off = _run(tmp_path / "off", monkeypatch, confirm_on_holdout=False)[1]
     assert off.m4_holdout is None and off.m4_holdout_detail == {}
+
+
+def test_a_measured_hypothesis_with_no_held_out_result_makes_the_pass_partial(tmp_path, monkeypatch):
+    """On tml-d24-varloop / CharXiv a hypothesis supported on ``pass_lens.pl_top1_flip_rate`` had
+    no held-out result for it, and the pass was reported complete with nothing missing."""
+    from evalrx.eval_agent.hypothesis import hypothesis_id
+
+    h = _hyp("coverage_verification_gap.n_unique")
+    _loop, report, _seen = _run(tmp_path, monkeypatch, confirm_on_holdout=True, hypotheses=[h],
+                                routed=("test_signal", "test_signal_unmet"))
+    assert report.m4_holdout == "partial" and report.m4_holdout_detail["not_rerun"] == {}
+    assert report.m4_holdout_detail["unmeasured"] == {hypothesis_id(h): "coverage_verification_gap.n_unique"}
+    # never measured on the explore half either: the held-out pass lost nothing
+    never = _run(tmp_path / "never", monkeypatch, confirm_on_holdout=True, hypotheses=[h],
+                 routed=("test_signal_unmet", "test_signal_unmet"))[1]
+    assert never.m4_holdout == "confirmed" and "unmeasured" not in never.m4_holdout_detail
+    both = _run(tmp_path / "both", monkeypatch, confirm_on_holdout=True, hypotheses=[h],
+                routed=("test_signal", "test_signal"))[1]
+    assert both.m4_holdout == "confirmed" and "unmeasured" not in both.m4_holdout_detail
+
