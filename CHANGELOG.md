@@ -6,6 +6,18 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed — The held-out M4 pass on the judge route has no probe-call time budget
+
+- `JudgePolicy` runs the held-out pass with `ProbeAgent.time_budget_sec` off (it was
+  1800 s times the number of analyzers in the largest group) and puts the budget back
+  afterwards. The budget bounds a probe call whose cost is not known yet; the pass
+  re-runs analyzers that already ran on the explore cases with the same arguments,
+  and one skipped for time left its hypotheses unmeasured (`"partial"`) after the
+  other analyzers had been paid for. On Qwen3.6-35B-A3B / CharXiv `expert_knockout`
+  took 3587.5 s on 256 held-out cases against 3600 s, with `routing_patching` still
+  to start. A pass can still be `"partial"` when an analyzer fails or a signal has no
+  result. The fixed route and `run_confirm` keep the call budget.
+
 ### Changed — The held-out M4 pass keeps one record of what it could not measure
 
 - `m4_holdout_detail["unmeasured"]` maps a hypothesis id to the reason its signal has

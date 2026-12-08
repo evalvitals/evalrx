@@ -215,10 +215,11 @@ class JudgePolicy:
                     if _routed_by(tr) not in ("", "no_test_signal", "test_signal_unmet")}
         agent = state.stages.probe_agent
         budget = getattr(agent, "time_budget_sec", 0.0)
-        # one probe call runs a group's analyzers, where the judge spread them over
-        # several: each analyzer gets what one of those calls was allowed
+        # no call budget here: it bounds a probe call whose cost nobody knows yet, and
+        # these analyzers already ran on the explore cases with these arguments. One
+        # skipped for time would leave its hypotheses unmeasured after the others' cost
         if budget:
-            agent.time_budget_sec = budget * max(len(settings) for _members, settings in groups)
+            agent.time_budget_sec = 0.0
         try:
             results, status = state.stages.test_on_holdout(
                 state.all_hypotheses, target, names, timings, groups=groups)

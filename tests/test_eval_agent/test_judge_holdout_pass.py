@@ -7,7 +7,10 @@ from. On tml-d24-varloop / BabyVision the pass-count contrast the explore half s
 from __future__ import annotations
 
 import json
+import time
 from types import SimpleNamespace
+
+import pytest
 
 from evalrx.analysis.stats_tools import StatsToolResult
 from evalrx.core.capability import Capability
@@ -24,6 +27,7 @@ from evalrx.eval_agent.loop.judge.tools import ToolOutcome, ToolRegistry, ToolSp
 from evalrx.eval_agent.loop.stages import Stages
 from evalrx.eval_agent.runlog.context import RunContext
 from evalrx.eval_agent.stages.hypothesis_tester import HypothesisTestResult
+from evalrx.eval_agent.stages.probe_agent import ProbeAgent
 from evalrx.eval_agent.stages.protocol import ExperimentProtocol
 from tests.conftest import FakeModel
 from tests.test_eval_agent.holdout_support import hyp, report, signal
@@ -82,8 +86,11 @@ def _result(h: Hypothesis, status: HypothesisStatus, routed: str = "") -> Hypoth
 
 
 def _run(tmp_path, monkeypatch, *, confirm_on_holdout, held_out_status=HypothesisStatus.INCONCLUSIVE,
-         hypotheses=None, val_data=None, unmeasured=None, routed=("", "")):
-    """One judge-driven run whose only tool files a supported hypothesis; the held-out pass is recorded."""
+         hypotheses=None, val_data=None, unmeasured=None, routed=("", ""), probe_agent=None, held_out=None):
+    """One judge-driven run whose only tool files a supported hypothesis; the held-out pass is recorded.
+
+    *held_out* stands in for the recorded pass; *probe_agent* is the run's M1.
+    """
     hypotheses = [hyp("coverage_verification_gap.n_unique")] if hypotheses is None else hypotheses
     seen: dict = {}
 
@@ -101,13 +108,13 @@ def _run(tmp_path, monkeypatch, *, confirm_on_holdout, held_out_status=Hypothesi
                                 handler=lambda board, params: ToolOutcome(True, "stop")))
         return tools
 
-    def held_out(self, hyps, target, names, timings, *, groups=None):
+    def recorded(self, hyps, target, names, timings, *, groups=None):
         seen.update(names=list(names), target_ids=[c.id for c in target], n=len(hyps),
                     budget=self.probe_agent.time_budget_sec, groups=groups)
         self.last_holdout = {"analyzers": list(names), "unmeasured": dict(unmeasured or {}), "family": None}
         return [_result(h, held_out_status, routed[1]) for h in hyps], ("partial" if unmeasured else "confirmed")
 
-    monkeypatch.setattr(Stages, "test_on_holdout", held_out)
+    monkeypatch.setattr(Stages, "test_on_holdout", held_out or recorded)
     judge = _Judge([json.dumps({"tool": "test_hypothesis", "params": {}, "rationale": "r"}),
                     json.dumps({"tool": "stop", "params": {"resolved": False, "reason": "done"}, "rationale": "r"})])
     ctx = RunContext(tmp_path / "run", verbose=False)
@@ -115,7 +122,7 @@ def _run(tmp_path, monkeypatch, *, confirm_on_holdout, held_out_status=Hypothesi
         model=FakeModel(capabilities={Capability.GENERATE}),
         protocol=ExperimentProtocol(description="held-out pass", target_modalities=frozenset({"text"})),
         policy=JudgePolicy(judge, registry_factory=registry, confirm_on_holdout=confirm_on_holdout),
-        confirm_split=0.5, confirm_split_seed=0, val_data=val_data, run_logger=ctx.logger)
+        probe_agent=probe_agent, confirm_split=0.5, confirm_split_seed=0, val_data=val_data, run_logger=ctx.logger)
     return loop, loop.run(_cases()), seen
 
 
@@ -129,7 +136,7 @@ def test_the_held_out_verdicts_are_the_runs_and_the_explore_ones_are_kept(tmp_pa
     assert explored.status == HypothesisStatus.SUPPORTED and final.status == HypothesisStatus.INCONCLUSIVE
     assert final.evidence["explore_status"] == "supported"
     assert report.verified_hypotheses == [] and report.resolved is False     # supported on explore only
-    assert loop.stages().probe_agent.time_budget_sec == seen["budget"]        # one analyzer: one call's budget, restored
+    assert seen["budget"] == 0 and loop.stages().probe_agent.time_budget_sec > 0    # no call budget in the pass; restored
 
 
 def test_a_hypothesis_supported_on_the_held_out_cases_is_verified(tmp_path, monkeypatch):
@@ -143,14 +150,50 @@ def test_without_the_pass_the_report_is_the_explore_one(tmp_path, monkeypatch):
     assert report.resolved is True and report.all_test_results[0].status == HypothesisStatus.SUPPORTED
 
 
-def test_several_analyzers_each_get_one_calls_budget(tmp_path, monkeypatch):
+def test_several_analyzers_are_one_group_run_without_the_call_budget(tmp_path, monkeypatch):
     hypotheses = [hyp("coverage_verification_gap.n_unique"), hyp("pass_lens.pl_margin_p3"), hyp("p1")]
     loop, _, seen = _run(tmp_path, monkeypatch, confirm_on_holdout=True, hypotheses=hypotheses)
-    once = loop.stages().probe_agent.time_budget_sec
     assert seen["names"] == ["coverage_verification_gap", "pass_lens", "loop_contrast"] and seen["n"] == 3
     ((members, settings),) = seen["groups"]              # no analyzer was called twice: one group
     assert members == hypotheses and settings == {"coverage_verification_gap": {}, "pass_lens": {}, "loop_contrast": {}}
-    assert once > 0 and seen["budget"] == 3 * once
+    assert seen["budget"] == 0 and loop.stages().probe_agent.time_budget_sec > 0
+
+
+def test_an_analyzer_that_outlasts_the_call_budget_does_not_cost_the_next_one_its_held_out_run(tmp_path, monkeypatch):
+    """expert_knockout on 256 Qwen3.6 cases takes 59 minutes, twice the budget of a probe call."""
+    class Slow(FakeModel):
+        def generate(self, inputs, **kwargs) -> str:
+            time.sleep(0.05)
+            return "Answer: 1"
+
+    def both(agent) -> set:                  # a model of its own each time: answers are kept by model
+        return set(agent.probe(Slow(capabilities={Capability.GENERATE}), _cases(2),
+                               analyzers=["prompt_contrast", "termination_audit"]))
+
+    pair = {"prompt_contrast", "termination_audit"}
+    assert both(ProbeAgent(time_budget_sec=0.01, max_workers=1)) == {"prompt_contrast"}     # a judge's call skips the second
+
+    def held_out(self, hyps, target, names, timings, *, groups=None):
+        seen["ran"] = both(self.probe_agent)
+        self.last_holdout = {"analyzers": list(names), "unmeasured": {}, "family": None}
+        return [_result(h, HypothesisStatus.INCONCLUSIVE) for h in hyps], "confirmed"
+
+    seen: dict = {}
+    agent = ProbeAgent(time_budget_sec=0.01, max_workers=1)
+    loop, report, _ = _run(tmp_path, monkeypatch, confirm_on_holdout=True, probe_agent=agent, held_out=held_out)
+    assert seen["ran"] == pair and report.m4_holdout == "confirmed"
+    assert loop.stages().probe_agent is agent and agent.time_budget_sec == 0.01          # the judge's budget is back
+
+
+def test_the_call_budget_is_back_when_the_held_out_pass_raises(tmp_path, monkeypatch):
+    agent = ProbeAgent(time_budget_sec=7.0)
+
+    def held_out(self, hyps, target, names, timings, *, groups=None):
+        raise RuntimeError("the model went away")
+
+    with pytest.raises(RuntimeError, match="went away"):
+        _run(tmp_path, monkeypatch, confirm_on_holdout=True, probe_agent=agent, held_out=held_out)
+    assert agent.time_budget_sec == 7.0
 
 
 def test_no_measured_evidence_means_no_pass_and_the_explore_verdicts_stand(tmp_path, monkeypatch):
