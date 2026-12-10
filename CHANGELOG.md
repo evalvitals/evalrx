@@ -6,6 +6,31 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed — `gradcam` keeps the autograd graph from its layer up, not from the first layer
+
+A loaded model's weights all require grad, so the gradient pass recorded every layer,
+and `gradcam` reads one. On Qwen3.6-35B-A3B (40 layers, layer 20 read, weights 65 GB on
+an 80 GB card) that was 18 MB a prompt token: CharXiv prompts from about 690 tokens on
+were skipped as `out_of_memory`, 9 of 16 cases in one triage run and 34 of 54 in another.
+
+- `_internals.access.weights_as_constants(model)`: no weight requires grad inside the
+  block, and every flag is put back on exit, also on an error. `gradcam` runs its forward
+  in it, so the state its hook records is a leaf and the layers below run as under
+  `no_grad`. Measured on the 16 cases: 7.7 MB a token (43%), all 16 fit (the longest,
+  1,017 tokens, peaks 8.2 GB above the weights), and on the 7 that fit both ways the
+  gradient is the same element by element; the margins are the same on all 16. The
+  changed analyzer on the 54 cases the second triage run planned: all 54 measured (peaks
+  1.9 to 9.3 GB above the weights), and the 20 rows the unchanged analyzer had written
+  are the same in every reading.
+- Not on a stack whose layers read side state (Inkling 2's block states and messages):
+  the state entering a block's first layer is handed on as side state too, and a leaf
+  loses that part of the gradient. On the tiny loop stack the gradient differs at every
+  execution of such a layer (5 of the 10) and at no other, and the default layer is one
+  of them. On these stacks the pass keeps the whole graph as before, and the readings are
+  unchanged.
+- `generic_attention` and `attribution_patching` are unchanged: they differentiate
+  towards tensors that require grad because the weights do.
+
 ### Changed — The held-out M4 pass on the judge route has no probe-call time budget
 
 - `JudgePolicy` runs the held-out pass with `ProbeAgent.time_budget_sec` off (it was

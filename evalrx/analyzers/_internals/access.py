@@ -9,6 +9,8 @@ message instead of an ``AttributeError`` three calls deep.
 from __future__ import annotations
 
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -45,6 +47,38 @@ def torch_module(model: "Model", analyzer: str = "this analyzer") -> Any:
             f"white-box model (hf_local); {type(model).__name__} exposes no torch module."
         )
     return module
+
+
+@contextmanager
+def weights_as_constants(model: "Model", analyzer: str = "this analyzer") -> Iterator[None]:
+    """Take *model*'s weights out of the autograd graph while active.
+
+    A gradient pass (``CaptureSpec(with_grad=True)``) records every operation on a tensor
+    that requires grad, and a loaded model's weights all do: the graph starts at the first
+    layer, whatever the analyzer differentiates towards. On Qwen3.6-35B-A3B that was 18 MB
+    a prompt token, and a prompt of 700 tokens no longer fit beside the weights on an 80 GB
+    card. Inside this block no weight requires grad, so the graph starts at the state a hook
+    makes a leaf of (``residual_hooks(keep_grad=True)``): the layers below it run as under
+    ``no_grad`` and the ones above keep what the gradient towards that state needs (7.7 MB
+    a token from the middle layer). The logits and that gradient are unchanged.
+
+    Only for a pass that differentiates towards such a leaf, on a stack where the layer is
+    the state's only reader. A tensor that requires grad because the weights do
+    (``generic_attention``'s attention probabilities) has no graph in here. Where layers
+    read side state (:data:`SIDE_STATE_ARGS`) a state can reach later layers past its own,
+    and the leaf loses that way: on the tiny Inkling 2 loop stack the gradient differs at
+    every execution of a block's first layer (``is_block_boundary``: the state entering it
+    is handed on as side state) and at no other. Every weight's flag is put back on exit,
+    also on an error; a weight that did not require grad is left alone.
+    """
+    weights = [p for p in torch_module(model, analyzer).parameters() if p.requires_grad]
+    for p in weights:
+        p.requires_grad_(False)
+    try:
+        yield
+    finally:
+        for p in weights:
+            p.requires_grad_(True)
 
 
 def tokenizer_of(model: "Model") -> Any:

@@ -30,6 +30,7 @@ References:
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
 from evalrx.core.analyzer import Analyzer
@@ -51,7 +52,9 @@ class GradCAMAnalyzer(Analyzer):
                    absolute index (negative allowed).
         target:    ``"prediction"`` (clean top-1 vs top-2) or ``"gold"``.
         max_cases: label-stratified cap; 0 (the default) = every case.
-                   Cost: one forward + one backward per case.
+                   Cost: one forward + one backward per case. The graph is kept
+                   from ``layer`` up (the weights are constants for the pass);
+                   from the first layer on a stack whose layers read side state.
     """
 
     name = "gradcam"
@@ -87,7 +90,12 @@ class GradCAMAnalyzer(Analyzer):
         import numpy as np
         import torch
 
-        from evalrx.analyzers._internals.access import decoder_stack, media_positions, torch_module
+        from evalrx.analyzers._internals.access import (
+            decoder_stack,
+            media_positions,
+            torch_module,
+            weights_as_constants,
+        )
         from evalrx.analyzers._internals.maps import (
             SpatialMapResult,
             group_maps,
@@ -109,8 +117,13 @@ class GradCAMAnalyzer(Analyzer):
         first_id: "str | None" = None
         def measure(case: Any) -> None:
             nonlocal first_id
-            with residual_hooks(model, capture={layer: None}, keep_grad=True,
-                                analyzer=self.name) as hooks:
+            # The gradient is taken towards one layer's state: with the weights as constants the
+            # hook's state is a leaf, and no graph is kept for the layers below it. Not where
+            # layers read side state: the state entering a block's first layer is handed on
+            # as side state too (Inkling 2), and a leaf would lose that part of the gradient.
+            constants = nullcontext() if stack.side_state else weights_as_constants(model, self.name)
+            with constants, residual_hooks(model, capture={layer: None}, keep_grad=True,
+                                           analyzer=self.name) as hooks:
                 trace = model.forward(case.inputs, capture={Capability.LOGITS}, spec=spec)
             slot, media = media_positions(trace)
             if slot != "image":

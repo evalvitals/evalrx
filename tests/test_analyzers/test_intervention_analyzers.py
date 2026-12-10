@@ -411,6 +411,78 @@ def test_gradcam_overlays_land_on_the_case_image(vlm, tmp_path):
                                        "c0_gradcam_diff_map_fail_minus_pass_overlay.png"}
 
 
+def _gradcam_families() -> tuple[str, ...]:
+    from tests.tiny_whitebox import HYBRID_FAMILIES, LOOPED_FAMILIES, MOE_FAMILIES
+
+    return tuple(dict.fromkeys((*FAMILIES, *HYBRID_FAMILIES, *LOOPED_FAMILIES, *MOE_FAMILIES)))
+
+
+@pytest.mark.parametrize("family", _gradcam_families())
+def test_gradcam_keeps_no_graph_below_its_layer_and_reads_the_same_maps(family, monkeypatch):
+    """A loaded model's weights all require grad, so a gradient pass keeps the graph from the
+    first layer on: on a 35B model that was 18 MB a prompt token, and Grad-CAM reads one layer.
+    With the weights as constants the graph starts at the state the hook hands the forward.
+    Where layers read side state, the state entering a block's first layer is handed on as
+    side state too (the default layer of the tiny loop stack is such a one), and the graph
+    stays whole."""
+    import numpy as np
+
+    from evalrx.analyzers.attribution.gradcam import GradCAMAnalyzer
+
+    model, batch = TinyVLM(family), _batch()
+    module = access.torch_module(model)
+    fixed = next(iter(module.parameters()))
+    fixed.requires_grad_(False)                       # a weight the host froze stays frozen
+    before = [p.requires_grad for p in module.parameters()]
+    assert sum(before) == len(before) - 1
+    seen: dict[str, list] = {"weights": [], "leaf": []}
+    real_forward, real_grad = model.forward, torch.autograd.grad
+
+    def forward(inputs, capture, spec=None):
+        if spec is not None and getattr(spec, "with_grad", False):
+            seen["weights"].append(any(p.requires_grad for p in module.parameters()))
+        return real_forward(inputs, capture, spec)
+
+    def grad(outputs, inputs, *args, **kwargs):
+        seen["leaf"].append(inputs.is_leaf)
+        return real_grad(outputs, inputs, *args, **kwargs)
+
+    monkeypatch.setattr(model, "forward", forward)
+    monkeypatch.setattr(torch.autograd, "grad", grad)
+    result = GradCAMAnalyzer().run(model, batch)
+    whole = bool(access.decoder_stack(module).side_state)
+    assert whole == (family == "inkling2_loop")
+    assert seen["weights"] == [whole] * 4 and seen["leaf"] == [not whole] * 4
+    assert [p.requires_grad for p in module.parameters()] == before
+
+    # the weights in the graph, as before: the same margins, shares and maps
+    monkeypatch.setattr(access, "weights_as_constants", lambda *a, **k: contextlib.nullcontext())
+    seen["weights"].clear(), seen["leaf"].clear()
+    old = GradCAMAnalyzer().run(model, batch)
+    assert seen["weights"] == [True] * 4 and seen["leaf"] == [False] * 4
+    assert result.findings["per_case"] == old.findings["per_case"]
+    for case_id, cam in result.artifacts["per_case_maps"].items():
+        assert np.array_equal(cam, old.artifacts["per_case_maps"][case_id])
+
+
+def test_the_weights_require_grad_again_after_a_gradient_pass_that_failed(vlm, monkeypatch):
+    from evalrx.analyzers.attribution.gradcam import GradCAMAnalyzer
+
+    module = access.torch_module(vlm)
+    before = [p.requires_grad for p in module.parameters()]
+    assert all(before)
+    monkeypatch.setattr(vlm, "forward", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("the forward failed")))
+    with pytest.raises(RuntimeError, match="the forward failed"):
+        GradCAMAnalyzer().run(vlm, _batch())
+    assert [p.requires_grad for p in module.parameters()] == before
+    with access.weights_as_constants(vlm):
+        assert not any(p.requires_grad for p in module.parameters())
+        with access.weights_as_constants(vlm):        # nested: the inner block changes nothing
+            pass
+        assert not any(p.requires_grad for p in module.parameters())
+    assert [p.requires_grad for p in module.parameters()] == before
+
+
 def test_generic_attention_contract(vlm):
     from evalrx.analyzers.attribution.generic_attn import GenericAttentionExplainability
 
