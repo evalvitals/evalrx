@@ -87,6 +87,8 @@ class Layer:
     ``served_by`` names battery steps that already answer it. ``case_filter``
     narrows the route's FAIL cases to the ones the question is about, and
     ``filter_note`` says so in the layer's state (the trace and the report).
+    ``own_route_only``: the scored scheduler's exploration never takes the layer's
+    candidate to another route (its readings are not comparable there).
     """
 
     rule_id: str
@@ -97,6 +99,7 @@ class Layer:
     case_filter: "Callable[[dict[str, Any]], bool] | None" = None
     filter_note: str = ""
     source: str = "cold-start prior (rules.LAYERS)"
+    own_route_only: bool = False
 
 
 LAYERS: tuple[Layer, ...] = (
@@ -219,7 +222,10 @@ _LOOP_LAYER_AFTER = {"Up": "U2", "Sp": "Sb", "Ul": "Up", "Ux": "Ul", "Sl": "S3",
 #: rewritten (``Analyzer.config_gap``: a router that leaves the choice to its layer), and
 #: ``Sw`` where no case has media. Their drops are in logits of the answer margin, so a route
 #: whose FAIL cases have a smaller margin than their controls has less to lose: the cards say
-#: so, and carry the shares beside the drops.
+#: so, and carry the shares beside the drops. For the same reason the two stay on route S
+#: (``own_route_only``): exploration takes ``Sr``, which only reads, to the other routes, and
+#: never them (on Qwen3.6-35B-A3B / CharXiv the unstable errors it ran ``routing_patching``
+#: on had a clean margin of 2.0 logits, their controls 3.9: 4 and 8 cases).
 ROUTING_LAYERS: tuple[Layer, ...] = (
     Layer("Sr", "S", "do the stable errors send their tokens to other experts than their controls do", (
         PlanStep("router_usage", {"n_shuffles": 0}, "Sr",
@@ -232,7 +238,8 @@ ROUTING_LAYERS: tuple[Layer, ...] = (
                  "position, the media tokens and the other prompt tokens in early, middle and late layers",
                  fidelity_check="patch", calls_per_case={"forward": 20}, evidence=EXPERTS_REWRITTEN,
                  first_token=True,
-                 caveat="drops are in logits of the answer margin: a smaller margin has less to lose"),)),
+                 caveat="drops are in logits of the answer margin: a smaller margin has less to lose"),),
+          own_route_only=True),
     Layer("Sw", "S", "is the media's effect on a stable error carried by which experts the tokens are sent to", (
         PlanStep("routing_patching", {"target": "prediction"}, "Sw",
                  "noise the media tokens, then exchange only the routers' expert choices between the clean "
@@ -240,7 +247,8 @@ ROUTING_LAYERS: tuple[Layer, ...] = (
                  "answer position",
                  fidelity_check="patch", calls_per_case={"forward": 11}, evidence=ROUTING_EXCHANGE,
                  first_token=True,
-                 caveat="the shares are read on the cases whose media effect is at least 1 logit"),)),
+                 caveat="the shares are read on the cases whose media effect is at least 1 logit"),),
+          own_route_only=True),
 )
 
 

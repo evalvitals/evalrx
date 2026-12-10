@@ -436,3 +436,45 @@ def test_the_noise_of_routing_patching_is_a_case_s_own_whatever_shares_the_batch
     parts = {**_rows(analyzer.run(model, CaseBatch(list(batch)[3:]))),
              **_rows(analyzer.run(model, CaseBatch(list(batch)[:3])))}
     assert len(whole) == 5 and whole == parts
+
+
+# -- exploration: the steps that rewrite the routing stay on their own route ----------------------
+
+
+def _wavering_image_cases() -> CaseBatch:
+    """Six unstable errors, six stable ones and twelve right answers, every case with an image of its own."""
+    done = {"finish_reason": "stop"}
+    cases = []
+    for i in range(6):
+        for j, (kind, observed, label) in enumerate((("waver", "No", Label.FAIL), ("stuck", "No", Label.FAIL),
+                                                     ("plain", "Yes", Label.PASS), ("plain-too", "Yes", Label.PASS))):
+            cases.append(FailureCase(id=f"{kind}{i}", inputs=Inputs(prompt=f"Q{i} {kind}?", image=image(4 * i + j)),
+                                     expected="Yes", observed=observed, label=label, metadata=dict(done)))
+    return CaseBatch(cases)
+
+
+def test_exploration_reads_the_routers_on_another_route_and_never_rewrites_them_there(tmp_path):
+    """``Sk`` and ``Sw`` read drops of the answer margin, and the FAIL cases of another route have
+    less margin to lose than a stable error's: exploration takes ``Sr`` outside route S, never them."""
+    if not HAS_QWEN3_5_MOE:
+        pytest.skip("transformers has no Qwen3.5-MoE class (needs >= 5)")
+    assert [(x.rule_id, x.own_route_only) for x in ROUTING_LAYERS] == [("Sr", False), ("Sk", True), ("Sw", True)]
+    assert not any(x.own_route_only for x in with_loop_layers(LAYERS))
+    model, cases = _Sees("qwen3_5_moe"), _wavering_image_cases()
+    model.own = {c.inputs.prompt: c.inputs.image.tobytes() for c in cases}
+    ident = {"spec": model.spec.key, "arch": {"loop_passes": model.loop_passes()},
+             "generation": {"max_new_tokens": 16}}
+    report = run_triage(model, cases, out_dir=tmp_path, model_identity=ident, n_fail=12, task_kind="yes_no",
+                        host_assumed_finish=True, scheduler="scored", explore_share=0.5,
+                        layers=layers_for(model.capabilities), progress=None, max_actions=60,
+                        analyzer_kwargs={"self_consistency": {"gen_kwargs": {"temperature": 1.0}}})
+    assert {tuple(r["routes"]) for r in report["cases"] if r["label"] == "fail"} == {("U",), ("S",)}
+    offered = {(t["route"], t["key"]) for d in [*report["decisions"], report["stop"]]
+               for t in [*d.get("explore_targets", []), *d.get("explore_filtered", [])]}
+    taken = {(d["route"], d["key"]) for d in report["decisions"] if d.get("choice") == "explore"}
+    assert ("U", "router_usage") in offered | taken
+    assert not {("U", "expert_knockout"), ("U", "routing_patching")} & (offered | taken)
+    # on their own route the two are candidates like any other layer's
+    for rule, key in (("Sk", "expert_knockout"), ("Sw", "routing_patching")):
+        assert (_layer(report, rule)["state"], _layer(report, rule)["via"]) == ("done", key)
+        assert {f["route"] for f in report["follow_ups"] if f["key"] == key} == {"S"}

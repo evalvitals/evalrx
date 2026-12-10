@@ -1092,8 +1092,8 @@ def run_triage(
         active (a low-frequency problem the rules do not pursue), and on every active route the
         representative of each other route's layer it does not own (outside its method family),
         when it has readings to compare with the PASS controls (a card: the H re-ask and
-        continuation only mean something where their check fired) and the layer does not narrow
-        its cases."""
+        continuation only mean something where their check fired), the layer does not narrow
+        its cases and is not kept to its own route (``Layer.own_route_only``)."""
         rows = []
         for row in active_routes(records, min_route_fail):
             if row["active"]:
@@ -1111,7 +1111,8 @@ def run_triage(
             fail_ids = route_fail_ids(records, route)
             controls = matched_controls(records, fail_ids, rank_of)[0]
             for layer in layers:
-                if layer.route != route and layer.case_filter is None and layer.candidates \
+                if layer.route != route and layer.case_filter is None and not layer.own_route_only \
+                        and layer.candidates \
                         and layer.candidates[0].name not in own and layer.candidates[0].name in CARDS:
                     rows.append((route, 99, layer, layer.candidates[0], fail_ids, controls,
                                  f"outside the route's method family (the representative of {layer.rule_id})"))

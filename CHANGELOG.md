@@ -31,6 +31,22 @@ were skipped as `out_of_memory`, 9 of 16 cases in one triage run and 34 of 54 in
 - `generic_attention` and `attribution_patching` are unchanged: they differentiate
   towards tensors that require grad because the weights do.
 
+### Changed — exploration leaves `Sk` and `Sw` on route S (`score-8`)
+
+The scored scheduler's exploration takes the representative of every other route's layer
+to each active route. With the routing layers that included `expert_knockout` and
+`routing_patching`, which were placed on route S alone because their readings are drops
+of the answer margin, and the FAIL cases of another route have less margin to lose. On
+Qwen3.6-35B-A3B / CharXiv the first decision of a scored run was `routing_patching` on
+the unstable errors (one chunk, never completed): their clean margin was 2.0 logits
+against 3.9 for their controls (4 and 8 cases).
+
+- `Layer.own_route_only`: exploration never takes the layer's candidate to another
+  route. Set on `Sk` and `Sw`. `Sr` (`router_usage`) only reads, and is still explored on
+  the other routes.
+- The rules, the value of a candidate and a run on a model without `ROUTING` are
+  unchanged; `RULES_VERSION` stays `rules-7`. The scoring version is `score-8`.
+
 ### Changed — The held-out M4 pass on the judge route has no probe-call time budget
 
 - `JudgePolicy` runs the held-out pass with `ProbeAgent.time_budget_sec` off (it was

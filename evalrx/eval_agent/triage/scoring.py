@@ -77,7 +77,9 @@ an opportunity to explore; with a cost table the spending is counted at the
 table's prices), not of the decisions (a decision may be one chunk). It draws from its own targets, the actions the rules and the value
 never take: the next candidate of each route with FAIL cases too few to be
 active (a low-frequency problem), and on each active route the representative
-of every other route's layer (outside the route's method family). A target fits
+of every other route's layer (outside the route's method family), but for a
+layer kept to its own route (``Layer.own_route_only``: the two that rewrite a
+mixture of experts' routing). A target fits
 when what exploration has spent, plus its conservative estimate (a budget
 check's), stays within ``explore_share`` of the evidence spent; whenever one
 fits, a seeded draw among them runs instead of the top candidate. Completing a
@@ -121,7 +123,7 @@ from typing import Any
 from evalrx.eval_agent.triage.actions import OK, UNSUPPORTED, PlanStep
 from evalrx.eval_agent.triage.evidence import StepEvidence
 
-SCORING_VERSION = "score-7"
+SCORING_VERSION = "score-8"
 
 
 @dataclass(frozen=True)
