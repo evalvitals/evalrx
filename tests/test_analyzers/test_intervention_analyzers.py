@@ -14,6 +14,7 @@ Two layers of checks:
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import math
 
@@ -38,7 +39,15 @@ from evalrx.core.capability import Capability  # noqa: E402
 from evalrx.core.case import CaseBatch, FailureCase, Inputs, Label  # noqa: E402
 from evalrx.core.result import Result  # noqa: E402
 from evalrx.core.spec import AttnSemantics  # noqa: E402
-from tests.tiny_whitebox import IMAGE_TOKEN, VEND, VSTART, TinyVLM, image  # noqa: E402
+from tests.tiny_whitebox import (  # noqa: E402
+    HYBRID_FAMILIES,
+    IMAGE_TOKEN,
+    TEXT_ONLY_FAMILIES,
+    VEND,
+    VSTART,
+    TinyVLM,
+    image,
+)
 
 FAMILIES = ("qwen2_5_vl", "qwen3_vl")
 
@@ -927,6 +936,45 @@ def test_patchscope_contract_with_media_words(vlm):
     for words in result.artifacts["media_words"].values():
         assert sorted(words) == [2, 5] and all(len(w) == 16 for w in words.values())
     assert set(f["mean_p_target_curves"]) == {"fail", "pass"}
+
+
+@pytest.mark.parametrize("family", FAMILIES + tuple(f for f in HYBRID_FAMILIES if f not in TEXT_ONLY_FAMILIES))
+def test_patchscope_decoding_forwards_return_no_cache_and_one_position(family, monkeypatch):
+    # A decoding forward is read at its placeholder only: it comes back without a cache (on
+    # a hybrid stack the linear-attention states of every row) and with that position's
+    # logits. A model that takes neither argument gives the same readings.
+    from evalrx.analyzers.lens.patchscope import PatchscopeAnalyzer
+
+    model, cases = TinyVLM(family), _batch(2)
+    module, calls = model._loaded[0], []
+
+    def record(_module, _args, kwargs, output):
+        if "pixel_values" not in kwargs:  # the target prompt has no picture
+            calls.append((kwargs["input_ids"].shape[0], tuple(output.logits.shape[:2]),
+                          not {"cache", "past_key_values"} & set(output.keys())))  # the key by version
+
+    real = module.forward
+
+    @functools.wraps(real)
+    def without_either(**kwargs):
+        return real(**{k: v for k, v in kwargs.items() if k not in ("use_cache", "logits_to_keep")})
+
+    handle = module.register_forward_hook(record, with_kwargs=True)
+    try:
+        lean = PatchscopeAnalyzer(media_layers=2, batch_rows=5).run(model, cases)
+        n_lean = len(calls)
+        monkeypatch.setattr(module, "forward", without_either)
+        full = PatchscopeAnalyzer(media_layers=2, batch_rows=5).run(model, cases)
+    finally:
+        handle.remove()
+    assert n_lean and len(calls) == 2 * n_lean
+    assert all(shape == (rows, 1) and no_cache for rows, shape, no_cache in calls[:n_lean])
+    assert all(shape[1] > 1 and not no_cache for _rows, shape, no_cache in calls[n_lean:])
+    assert lean.artifacts["media_words"] == full.artifacts["media_words"]
+    assert lean.findings["patch_fidelity"]["faithful"] and full.findings["patch_fidelity"]["faithful"]
+    for cid, curve in lean.artifacts["readout_curves"].items():
+        assert curve["top1"] == full.artifacts["readout_curves"][cid]["top1"]
+        assert curve["p_target"] == pytest.approx(full.artifacts["readout_curves"][cid]["p_target"], abs=2e-4)
 
 
 def test_patchscope_reads_text_only_cases_and_skips_missing_gold(vlm):

@@ -67,6 +67,8 @@ from evalrx.core.registry import register_analyzer
 from evalrx.core.result import Result
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from evalrx.core.case import CaseBatch
     from evalrx.core.model import Model
 
@@ -91,6 +93,10 @@ class PatchscopeAnalyzer(Analyzer):
         max_cases:     label-stratified cap; 0 (the default) = every case.
                        Cost per case: 1 forward + one batched forward of the
                        short target prompt (+ media tokens × media_layers rows).
+
+    A decoding forward is read at the placeholder and nowhere else, so it is asked for no
+    cache and, where the model takes ``logits_to_keep``, for that position's logits only;
+    of a media token's row only the top token is kept.
     """
 
     name = "patchscope"
@@ -132,6 +138,8 @@ class PatchscopeAnalyzer(Analyzer):
                          max_cases=max_cases)
 
     def _run(self, model: "Model", cases: "CaseBatch") -> Result:
+        import inspect
+
         import torch
 
         from evalrx.analyzers._internals.access import (
@@ -164,10 +172,23 @@ class PatchscopeAnalyzer(Analyzer):
         placeholder = len(prompt_ids) - 1
         device = next(module.parameters()).device
         spec = CaptureSpec(to_cpu=False)
+        # A decoding forward is read at the placeholder, its last position, and nowhere else.
+        # The cache a model returns by default is per row: on Qwen3.6-35B-A3B the recurrent
+        # states of the 30 linear-attention layers are 4 GB for 64 rows.
+        accepted = inspect.signature(module.forward).parameters
+        lean: dict[str, Any] = {}
+        if "use_cache" in accepted or any(p.kind is p.VAR_KEYWORD for p in accepted.values()):
+            lean["use_cache"] = False
+        if "logits_to_keep" in accepted:
+            lean["logits_to_keep"] = 1
 
-        def decode(sources: "list[tuple[int, Any]]") -> Any:
-            """Placeholder logits ``(rows, vocab)``: row ``i`` carries ``sources[i] = (layer, vector)``."""
-            out = []
+        def placeholder_logits(ids: Any) -> Any:
+            """The placeholder's logits ``(rows, vocab)`` of one forward of the target prompt."""
+            return module(input_ids=ids, **lean).logits[:, -1].float()
+
+        def decode(sources: "list[tuple[int, Any]]") -> "Iterator[Any]":
+            """Placeholder logits, a batch ``(rows, vocab)`` at a time: row ``i`` of them all
+            carries ``sources[i] = (layer, vector)``."""
             for start in range(0, len(sources), max(1, self.batch_rows)):
                 chunk = sources[start:start + self.batch_rows]
                 patches: dict[int, list] = {}
@@ -175,17 +196,16 @@ class PatchscopeAnalyzer(Analyzer):
                     patches.setdefault(layer, []).append((row, placeholder, vector))
                 ids = torch.tensor([prompt_ids] * len(chunk), device=device)
                 with torch.no_grad(), batched_patch(model, patches, analyzer=self.name):
-                    logits = module(input_ids=ids).logits
-                out.append(logits[:, placeholder].float())
-            return torch.cat(out)
+                    rows = placeholder_logits(ids)
+                yield rows
 
         # The patch itself must be inert: writing the target's own residual back.
         check_layer = layers[len(layers) // 2]
         with torch.no_grad():
             with residual_hooks(model, capture={check_layer: [placeholder]}, carried=True,
                                 analyzer=self.name) as own:
-                plain = module(input_ids=torch.tensor([prompt_ids], device=device)).logits[0, placeholder].float()
-            patched = decode([(check_layer, own.captured[check_layer][0])])[0]
+                plain = placeholder_logits(torch.tensor([prompt_ids], device=device))[0]
+            patched = next(decode([(check_layer, own.captured[check_layer][0])]))[0]
         patch_diff = float((patched - plain).abs().max())
         scale = max(1.0, float(plain.abs().max()))
         fidelity = {"faithful": patch_diff <= 1e-3 * scale, "max_diff": round(patch_diff, 6),
@@ -212,7 +232,8 @@ class PatchscopeAnalyzer(Analyzer):
             last = trace.seq_len - 1
             _, media = media_positions(trace) if media_at else (None, [])
             trace_ids = list(trace.token_ids or [])
-            logits = trace.require(Capability.LOGITS)[-1:]
+            # a copy: a view of the last row would keep every position's logits
+            logits = trace.require(Capability.LOGITS)[-1:].clone()
             margin, why = build_margin(self.target, logits, model=model, case=case)
             if margin is None:
                 skipped[why] += 1
@@ -226,7 +247,8 @@ class PatchscopeAnalyzer(Analyzer):
             del trace
 
             states = res.captured  # step -> (seq, width of the site state)
-            readout = torch.softmax(decode([(layer, states[layer][last]) for layer in layers]), -1)
+            answer_rows = [(layer, states[layer][last]) for layer in layers]
+            readout = torch.softmax(torch.cat(list(decode(answer_rows))), -1)
             p_target = readout[:, forms].sum(-1).tolist()
             top1 = readout.argmax(-1).tolist()
             peak = max(range(len(layers)), key=lambda i: p_target[i])
@@ -254,7 +276,9 @@ class PatchscopeAnalyzer(Analyzer):
                     w for w in (content_word(tokenizer, t, special) for t in prompt) if w is not None})
                 texts[case.id] = str(case.inputs.prompt)
                 rows = [(layer, states[layer][pos]) for layer in media_at for pos in media]
-                ids = decode(rows).argmax(-1).tolist()
+                # each batch's top tokens, not its rows: a row is the vocabulary in floats (1 MB
+                # on Qwen3.6-35B-A3B) and a picture can be a thousand rows at each media layer
+                ids = [token for batch in decode(rows) for token in batch.argmax(-1).tolist()]
                 words: dict[int, list] = {}
                 for (layer, _), token in zip(rows, ids):
                     word = _word(tokenizer, token)

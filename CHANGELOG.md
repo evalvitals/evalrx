@@ -6,6 +6,36 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed — `patchscope` asks its decoding forwards for no cache and one position's logits
+
+`patchscope` reads a state by a forward of the short target prompt (21 tokens for the default)
+and looks at the placeholder, its last position, only. On Qwen3.6-35B-A3B (weights 65 GB on
+an 80 GB card) a CharXiv case took 6.3 to 9.3 GB above the weights, and a scored triage run
+lost 48 of its 64 sample cases: one chunk ran out of memory where the media rows were joined
+(a 2.5 GB block with 69 GB allocated and 7.9 GB reserved in fragments), and the step is
+blocked after a failed chunk. Where the memory went, measured on those 64 cases:
+
+- 5.1 GB was one decoding forward of 64 rows, the same for every case. 4.0 GB of it was the
+  cache a model returns by default: the recurrent states of the 30 linear-attention layers,
+  2.1 MB a row and layer, which `patchscope` never reads. The forwards now pass
+  `use_cache=False`: 1.3 GB a forward, the placeholder's logits the same bit for bit.
+- `logits_to_keep=1` where the model's forward has the argument: the logits of 64 rows are
+  0.03 GB, not 0.62 GB.
+- A media token is read for its top token, and its row of the vocabulary (1 MB) was kept
+  until the last batch and then joined with the others: 2.8 GB for a picture of 1,024 tokens
+  at three layers, twice at the join. Each batch is now reduced to its top tokens.
+- The last row of the case's own logits is a copy; as a view it kept every position's
+  (0.5 GB at 1,141 tokens).
+
+On the 64 cases, one at a time, the unchanged against the changed analyzer: the peak above
+the weights goes from 6.3 / 8.1 / 9.3 GB (least / median / most) to 1.5 / 1.6 / 2.6 GB, and
+the most is now the case's own forward (the vision tower at 1,024 image tokens). Every
+reading is the same: 924 row readings, 2,560 curve points and as many top tokens, 124,032
+media words, and the patch check is 0.0 both ways. The changed analyzer on all 64 in one
+call writes the same rows and peaks 2.8 GB above the weights. The time is the same (931 s
+and 890 s). On the tiny models of the test suite (nine families) the output is unchanged
+too.
+
 ### Changed — `gradcam` keeps the autograd graph from its layer up, not from the first layer
 
 A loaded model's weights all require grad, so the gradient pass recorded every layer,
